@@ -139,7 +139,9 @@ fun MarkdownPreview(
     ) {
         itemsIndexed(
             items = document.blocks,
-            key = { index, block -> "${index}_${block.lineIndex}_${block::class.simpleName}" },
+            // The source line and block kind remain stable when blocks are inserted
+            // earlier in the document, preserving lazy item composition and state.
+            key = { _, block -> "${block.lineIndex}_${block::class.simpleName}" },
         ) { _, block ->
             MarkdownBlockView(
                 block = block,
@@ -1200,6 +1202,7 @@ class MarkdownSyntaxVisualTransformation(
     private val syntaxSpans: List<SyntaxSpan>,
     private val searchQuery: String,
     private val activeMatchStart: Int = -1,
+    private val searchMatchOffsets: List<Int>? = null,
 ) : VisualTransformation {
     override fun filter(text: AnnotatedString): TransformedText {
         val raw = text.text
@@ -1223,16 +1226,22 @@ class MarkdownSyntaxVisualTransformation(
         // Search highlights
         val q = searchQuery.trim()
         if (q.isNotEmpty()) {
-            var idx = raw.indexOf(q, 0, ignoreCase = true)
-            val step = q.length.coerceAtLeast(1)
-            while (idx >= 0) {
+            val matches = searchMatchOffsets ?: buildList {
+                var idx = raw.indexOf(q, 0, ignoreCase = true)
+                val step = q.length.coerceAtLeast(1)
+                while (idx >= 0) {
+                    add(idx)
+                    idx = raw.indexOf(q, idx + step, ignoreCase = true)
+                }
+            }
+            matches.forEach { idx ->
+                if (idx < 0 || idx >= len) return@forEach
                 val isActive = idx == activeMatchStart
                 builder.addStyle(
                     if (isActive) SEARCH_HIGHLIGHT_STYLE else SEARCH_INACTIVE_STYLE,
                     idx,
                     (idx + q.length).coerceAtMost(len),
                 )
-                idx = raw.indexOf(q, idx + step, ignoreCase = true)
             }
         }
 

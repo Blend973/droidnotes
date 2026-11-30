@@ -61,6 +61,7 @@ data class EditorUiState(
     val hasUnsavedChanges: Boolean = false,
     val parsedDocument: MarkdownDocument = MarkdownDocument(emptyList(), emptyMap(), 0, 0),
     val syntaxSpans: List<SyntaxSpan> = emptyList(),
+    val syntaxSpansContent: String = "",
     val preferences: EditorPreferences = EditorPreferences(),
     val activePaneMode: ActivePaneMode = ActivePaneMode.EDIT,
     val showFindBar: Boolean = false,
@@ -103,6 +104,7 @@ class EditorViewModel(
         val saveStatus: SaveStatus = SaveStatus.SAVED,
         val parsedDocument: MarkdownDocument = MarkdownDocument(emptyList(), emptyMap(), 0, 0),
         val syntaxSpans: List<SyntaxSpan> = emptyList(),
+        val syntaxSpansContent: String = "",
         val paneOverride: ActivePaneMode? = null,
         val showFindBar: Boolean = false,
         val showReplaceBar: Boolean = false,
@@ -122,13 +124,30 @@ class EditorViewModel(
     )
 
     private val draft = MutableStateFlow(InternalDraft())
-    private val undoStack = ArrayDeque<TextFieldValue>()
-    private val redoStack = ArrayDeque<TextFieldValue>()
-    private var lastUndoPushMs = 0L
+    private data class EditOperation(
+        val start: Int,
+        val deletedText: String,
+        val insertedText: String,
+        val previousSelection: TextRange,
+        val newSelection: TextRange,
+        val timestampMs: Long,
+        val coalescible: Boolean,
+    ) {
+        val retainedChars: Long get() = deletedText.length.toLong() + insertedText.length
+    }
+
+    private val undoStack = ArrayDeque<EditOperation>()
+    private val redoStack = ArrayDeque<EditOperation>()
+    private val historyEntryLimit = 500
+    private val historyCharBudget = 2_000_000L
+    private var historyChars = 0L
     private var autoSaveJob: Job? = null
     private var parseJob: Job? = null
     private var findJob: Job? = null
+    @kotlin.jvm.Volatile
     private var findRevision = 0L
+    @kotlin.jvm.Volatile
+    private var parseRevision = 0L
     private var dirty = false
 
     private val noteTitlesFlow = repository.observeNoteTitles()
@@ -162,6 +181,7 @@ class EditorViewModel(
             hasUnsavedChanges = d.saveStatus != SaveStatus.SAVED,
             parsedDocument = d.parsedDocument,
             syntaxSpans = d.syntaxSpans,
+            syntaxSpansContent = d.syntaxSpansContent,
             preferences = prefs,
             activePaneMode = d.paneOverride ?: defaultMode,
             showFindBar = d.showFindBar,
@@ -236,6 +256,7 @@ class EditorViewModel(
                         lineCount = loaded.lineCount,
                         parsedDocument = loaded.doc,
                         syntaxSpans = loaded.spans,
+                        syntaxSpansContent = note.content,
                         showFindBar = trimmedQuery.isNotEmpty(),
                         findQuery = trimmedQuery,
                         findMatches = loaded.matches,
@@ -264,35 +285,95 @@ class EditorViewModel(
         onDraftMutated()
     }
 
-    fun onContentChange(newValue: TextFieldValue, forceUndoSnapshot: Boolean = false) {
+    fun onContentChange(newValue: TextFieldValue, forceUndoSnapshot: Boolean = false, preferredFindOffset: Int? = null) {
         val prev = draft.value.contentField
         val textChanged = newValue.text != prev.text
         if (textChanged) {
             pushUndoIfNeeded(prev, newValue, forceSnapshot = forceUndoSnapshot)
         }
-        applyContentField(newValue, textChanged)
+        applyContentField(newValue, textChanged, preferredFindOffset)
     }
 
     private fun pushUndoIfNeeded(prev: TextFieldValue, next: TextFieldValue, forceSnapshot: Boolean) {
+        val before = prev.text
+        val after = next.text
+        var prefix = 0
+        val commonLimit = minOf(before.length, after.length)
+        while (prefix < commonLimit && before[prefix] == after[prefix]) prefix++
+        var suffix = 0
+        while (suffix < before.length - prefix && suffix < after.length - prefix &&
+            before[before.length - 1 - suffix] == after[after.length - 1 - suffix]
+        ) suffix++
+        val deleted = before.substring(prefix, before.length - suffix)
+        val inserted = after.substring(prefix, after.length - suffix)
+        if (deleted.isEmpty() && inserted.isEmpty()) return
+
         val now = System.currentTimeMillis()
-        val lenDiff = kotlin.math.abs(next.text.length - prev.text.length)
-        val insertedBoundary = next.text.length > prev.text.length &&
-            next.selection.start > 0 &&
-            next.text.getOrNull(next.selection.start - 1)?.let { it == '\n' || it == ' ' } == true
-        val shouldPush = forceSnapshot ||
-            undoStack.isEmpty() ||
-            lenDiff > 1 ||
-            insertedBoundary ||
-            (now - lastUndoPushMs) >= 350L
-        if (shouldPush && undoStack.lastOrNull()?.text != prev.text) {
-            if (undoStack.size >= 100) undoStack.removeFirst()
-            undoStack.addLast(prev)
-            lastUndoPushMs = now
+        val simpleInsertion = deleted.isEmpty() && inserted.length == 1 && !forceSnapshot
+        val previous = undoStack.lastOrNull()
+        if (simpleInsertion && previous != null && previous.coalescible &&
+            previous.start + previous.insertedText.length == prefix &&
+            now - previous.timestampMs <= 750L && previous.newSelection.collapsed &&
+            previous.newSelection.start == prefix
+        ) {
+            undoStack.removeLast()
+            historyChars -= previous.retainedChars
+            val combined = previous.copy(
+                insertedText = previous.insertedText + inserted,
+                newSelection = next.selection,
+                timestampMs = now,
+            )
+            undoStack.addLast(combined)
+            historyChars += combined.retainedChars
+        } else {
+            val operation = EditOperation(
+                start = prefix,
+                deletedText = deleted,
+                insertedText = inserted,
+                previousSelection = prev.selection,
+                newSelection = next.selection,
+                timestampMs = now,
+                coalescible = simpleInsertion,
+            )
+            undoStack.addLast(operation)
+            historyChars += operation.retainedChars
         }
+        redoStack.forEach { historyChars -= it.retainedChars }
         redoStack.clear()
+        trimHistory()
     }
 
-    private fun applyContentField(newValue: TextFieldValue, textChanged: Boolean) {
+    private fun trimHistory() {
+        while (undoStack.size + redoStack.size > historyEntryLimit || historyChars > historyCharBudget) {
+            // Drop the oldest undoable operation first. If only redo entries remain,
+            // discard the oldest redo entry so the budget covers both stacks.
+            when {
+                undoStack.isNotEmpty() -> historyChars -= undoStack.removeFirst().retainedChars
+                redoStack.isNotEmpty() -> historyChars -= redoStack.removeFirst().retainedChars
+                else -> break
+            }
+        }
+    }
+
+    private fun applyOperation(value: TextFieldValue, operation: EditOperation, undo: Boolean): TextFieldValue? {
+        val removed = if (undo) operation.insertedText else operation.deletedText
+        val inserted = if (undo) operation.deletedText else operation.insertedText
+        val end = operation.start + removed.length
+        // History can become stale after an external content replacement. Never
+        // apply an inverse edit to a different range or silently truncate it.
+        if (operation.start < 0 || end > value.text.length ||
+            value.text.regionMatches(operation.start, removed, 0, removed.length).not()
+        ) return null
+        val text = buildString(value.text.length - removed.length + inserted.length) {
+            append(value.text, 0, operation.start)
+            append(inserted)
+            append(value.text, end, value.text.length)
+        }
+        val selection = if (undo) operation.previousSelection else operation.newSelection
+        return TextFieldValue(text, TextRange(selection.start.coerceIn(0, text.length), selection.end.coerceIn(0, text.length)))
+    }
+
+    private fun applyContentField(newValue: TextFieldValue, textChanged: Boolean, preferredFindOffset: Int? = null) {
         val autoSave = uiState.value.preferences.autoSaveEnabled
         draft.update {
             it.copy(
@@ -304,12 +385,20 @@ class EditorViewModel(
                     autoSave -> SaveStatus.SAVING
                     else -> SaveStatus.UNSAVED
                 },
+                // Fold find invalidation into the same emission as the content change
+                // instead of a second draft update + recomposition per keystroke.
+                findMatches = if (textChanged) emptyList() else it.findMatches,
+                previewMatchBlockIndices = if (textChanged) emptyList() else it.previewMatchBlockIndices,
+                activeMatchIndex = if (textChanged) -1 else it.activeMatchIndex,
+                findMatchesQuery = if (textChanged) "" else it.findMatchesQuery,
+                findMatchesContent = if (textChanged) "" else it.findMatchesContent,
             )
         }
         if (textChanged) {
-            findRevision++
-            draft.update { it.copy(findMatches = emptyList(), previewMatchBlockIndices = emptyList(), activeMatchIndex = -1, findMatchesQuery = "", findMatchesContent = "") }
-            scheduleParseAndHighlights(newValue.text, draft.value.findQuery)
+            scheduleParseAndHighlights(newValue.text)
+            // Search is debounced independently from parsing; preferred offsets are
+            // not cancelled by the parse pass.
+            scheduleFindMatches(newValue.text, draft.value.findQuery, preferredFindOffset, navigateToActive = preferredFindOffset != null)
             onDraftMutated()
         }
     }
@@ -317,21 +406,37 @@ class EditorViewModel(
     fun undo() {
         if (undoStack.isEmpty()) return
         val current = draft.value.contentField
-        val previous = undoStack.removeLast()
-        if (redoStack.size >= 100) redoStack.removeFirst()
-        redoStack.addLast(current)
-        lastUndoPushMs = 0L
-        applyContentField(previous, textChanged = previous.text != current.text)
+        val operation = undoStack.last()
+        val restored = applyOperation(current, operation, undo = true)
+        if (restored == null) {
+            undoStack.clear()
+            redoStack.clear()
+            historyChars = 0L
+            draft.update { it.copy(canUndo = false, canRedo = false) }
+            return
+        }
+        undoStack.removeLast()
+        redoStack.addLast(operation)
+        applyContentField(restored, textChanged = restored.text != current.text)
+        draft.update { it.copy(canUndo = undoStack.isNotEmpty(), canRedo = redoStack.isNotEmpty()) }
     }
 
     fun redo() {
         if (redoStack.isEmpty()) return
         val current = draft.value.contentField
-        val restored = redoStack.removeLast()
-        if (undoStack.size >= 100) undoStack.removeFirst()
-        undoStack.addLast(current)
-        lastUndoPushMs = 0L
+        val operation = redoStack.last()
+        val restored = applyOperation(current, operation, undo = false)
+        if (restored == null) {
+            undoStack.clear()
+            redoStack.clear()
+            historyChars = 0L
+            draft.update { it.copy(canUndo = false, canRedo = false) }
+            return
+        }
+        redoStack.removeLast()
+        undoStack.addLast(operation)
         applyContentField(restored, textChanged = restored.text != current.text)
+        draft.update { it.copy(canUndo = undoStack.isNotEmpty(), canRedo = redoStack.isNotEmpty()) }
     }
 
     private fun applyToolbarOp(transform: (TextFieldValue) -> TextFieldValue) {
@@ -428,9 +533,8 @@ class EditorViewModel(
     }
 
     fun onFindQueryChange(query: String) {
-        val normalized = query.trim()
         draft.update { it.copy(findQuery = query, findMatches = emptyList(), previewMatchBlockIndices = emptyList(), activeMatchIndex = -1, findMatchesQuery = "", findMatchesContent = "") }
-        recomputeFindMatches(draft.value.contentField.text, draft.value.parsedDocument, normalized)
+        scheduleFindMatches(draft.value.contentField.text, query, navigateToActive = true)
     }
 
     fun toggleReplaceBar() {
@@ -452,9 +556,8 @@ class EditorViewModel(
         val newText = text.replaceRange(start, end, d.replaceQuery)
         val nextStart = start + d.replaceQuery.length
         val cursor = nextStart.coerceAtMost(newText.length)
-        onContentChange(TextFieldValue(newText, TextRange(cursor)), forceUndoSnapshot = true)
+        onContentChange(TextFieldValue(newText, TextRange(cursor)), forceUndoSnapshot = true, preferredFindOffset = nextStart)
         draft.update { it.copy(activeMatchIndex = -1) }
-        scheduleParseAndHighlights(newText, query, preferredOffset = nextStart)
     }
 
     fun replaceAll() {
@@ -467,9 +570,8 @@ class EditorViewModel(
         val cursor = d.contentField.selection.start.coerceIn(0, d.contentField.text.length)
         val newText = d.contentField.text.replace(query, d.replaceQuery, ignoreCase = true)
         val adjustedCursor = (cursor + matches.takeWhile { it < cursor }.sumOf { d.replaceQuery.length - query.length }).coerceIn(0, newText.length)
-        onContentChange(TextFieldValue(newText, TextRange(adjustedCursor)), forceUndoSnapshot = true)
+        onContentChange(TextFieldValue(newText, TextRange(adjustedCursor)), forceUndoSnapshot = true, preferredFindOffset = matches.firstOrNull())
         draft.update { it.copy(statusBanner = "Replaced $count occurrence(s)") }
-        scheduleParseAndHighlights(newText, query, preferredOffset = matches.firstOrNull())
     }
 
     fun stepFindMatch(delta: Int) {
@@ -698,7 +800,7 @@ class EditorViewModel(
             )
             undoStack.clear()
             redoStack.clear()
-            lastUndoPushMs = 0L
+            historyChars = 0L
             draft.update {
                 it.copy(
                     title = baseTitle,
@@ -706,6 +808,7 @@ class EditorViewModel(
                     lineCount = computed.third,
                     parsedDocument = computed.first,
                     syntaxSpans = computed.second,
+                    syntaxSpansContent = baseContent,
                     canUndo = false,
                     canRedo = false,
                     saveStatus = SaveStatus.SAVED,
@@ -790,77 +893,74 @@ class EditorViewModel(
         return indices
     }
 
-    private fun scheduleParseAndHighlights(content: String, query: String, preferredOffset: Int? = null) {
-        val revision = ++findRevision
+    private fun scheduleParseAndHighlights(content: String) {
+        val revision = ++parseRevision
+        // Read a single consistent snapshot: syntaxSpansContent and syntaxSpans are
+        // applied atomically, and capture before cancelling any in-flight parse.
+        val previousSnapshot = draft.value
+        val previousSyntaxContent = previousSnapshot.syntaxSpansContent
+        val previousSyntaxSpans = previousSnapshot.syntaxSpans
         parseJob?.cancel()
-        findJob?.cancel()
         parseJob = viewModelScope.launch(Dispatchers.Default) {
-            delay(60L)
-            val parsed = MarkdownParser.parse(content)
-            val spans = MarkdownParser.computeSyntaxSpans(content)
-            val lines = parsed.totalLines
-            val q = query.trim()
-            val matches = if (q.isNotEmpty()) findMatchOffsets(content, q) else emptyList()
-            val blockMatches = if (q.isNotEmpty()) {
-                MarkdownParser.findMatchingBlockIndices(parsed, q)
+            // Coalesce bursts of keystrokes before doing whole-document work.
+            delay(120L)
+            val parsed = MarkdownParser.parse(content, useDiskCache = false)
+            val spans = if (previousSyntaxContent.isNotEmpty() || previousSyntaxSpans.isNotEmpty()) {
+                MarkdownParser.updateSyntaxSpans(previousSyntaxContent, content, previousSyntaxSpans)
             } else {
-                emptyList()
+                MarkdownParser.computeSyntaxSpans(content)
             }
-            if (revision != findRevision || draft.value.contentField.text != content || draft.value.findQuery.trim() != q) return@launch
-            draft.update {
-                val nextActive = if (matches.isEmpty()) -1 else preferredOffset?.let { offset ->
-                    matches.indexOfFirst { it >= offset }.takeIf { it >= 0 }
-                } ?: 0
-                it.copy(
+            val lines = parsed.totalLines
+            if (revision != parseRevision || draft.value.contentField.text != content) return@launch
+            draft.update { current ->
+                // Preview block matching reuses the freshly parsed document; it does not
+                // depend on find-offset results, so ordering with search doesn't matter.
+                val q = current.findQuery.trim()
+                val blockMatches = if (q.isNotEmpty()) MarkdownParser.findMatchingBlockIndices(parsed, q) else emptyList()
+                current.copy(
                     parsedDocument = parsed,
                     syntaxSpans = spans,
+                    syntaxSpansContent = content,
                     lineCount = lines,
-                    findMatches = matches,
-                    findMatchesQuery = q,
-                    findMatchesContent = content,
                     previewMatchBlockIndices = blockMatches,
-                    activeMatchIndex = nextActive,
-                    contentField = if (preferredOffset != null && nextActive >= 0) {
-                        it.contentField.copy(selection = TextRange(matches[nextActive], (matches[nextActive] + q.length).coerceAtMost(content.length)))
-                    } else it.contentField,
-                    findNavigationSeq = if (preferredOffset != null && nextActive >= 0) it.findNavigationSeq + 1 else it.findNavigationSeq,
                 )
             }
         }
     }
 
-    private fun recomputeFindMatches(text: String, doc: MarkdownDocument, query: String, preferredOffset: Int? = null) {
+    private fun scheduleFindMatches(text: String, query: String, preferredOffset: Int? = null, navigateToActive: Boolean = false) {
         val revision = ++findRevision
         findJob?.cancel()
         val q = query.trim()
         if (q.isEmpty()) {
-            if (draft.value.findMatches.isNotEmpty() || draft.value.previewMatchBlockIndices.isNotEmpty()) {
-                draft.update {
-                    it.copy(
-                        findMatches = emptyList(),
-                        previewMatchBlockIndices = emptyList(),
-                        activeMatchIndex = -1,
-                    )
-                }
-            }
+            draft.update { it.copy(findMatches = emptyList(), previewMatchBlockIndices = emptyList(), activeMatchIndex = -1, findMatchesQuery = "", findMatchesContent = "") }
             return
         }
         findJob = viewModelScope.launch(Dispatchers.Default) {
-            val indices = findMatchOffsets(text, q)
-            val blockMatches = MarkdownParser.findMatchingBlockIndices(doc, q)
+            delay(100L)
+            val matches = findMatchOffsets(text, q)
+            val currentDoc = draft.value.parsedDocument.takeIf { draft.value.syntaxSpansContent == text }
+            val blockMatches = currentDoc?.let { MarkdownParser.findMatchingBlockIndices(it, q) }.orEmpty()
             if (revision != findRevision || draft.value.contentField.text != text || draft.value.findQuery.trim() != q) return@launch
             draft.update {
+                val active = if (matches.isEmpty()) -1 else preferredOffset?.let { offset ->
+                    matches.indexOfFirst { it >= offset }.takeIf { it >= 0 }
+                } ?: 0
                 it.copy(
-                    findMatches = indices,
+                    findMatches = matches,
                     findMatchesQuery = q,
                     findMatchesContent = text,
                     previewMatchBlockIndices = blockMatches,
-                    activeMatchIndex = if (indices.isEmpty()) -1 else (preferredOffset?.let { offset -> indices.indexOfFirst { it >= offset }.takeIf { it >= 0 } } ?: 0),
-                    findNavigationSeq = if (indices.isEmpty()) it.findNavigationSeq else it.findNavigationSeq + 1,
+                    activeMatchIndex = active,
+                    contentField = if (preferredOffset != null && active >= 0) it.contentField.copy(
+                        selection = TextRange(matches[active], (matches[active] + q.length).coerceAtMost(text.length)),
+                    ) else it.contentField,
+                    findNavigationSeq = if (active >= 0 && (navigateToActive || preferredOffset != null)) it.findNavigationSeq + 1 else it.findNavigationSeq,
                 )
             }
         }
     }
+
 
     override fun onCleared() {
         super.onCleared()

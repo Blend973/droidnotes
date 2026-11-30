@@ -14,8 +14,10 @@ object MarkdownParser {
         diskCache = MarkdownAstDiskCache(cacheDir)
     }
 
-    fun parse(source: String): MarkdownDocument {
-        val cache = diskCache
+    fun parse(source: String, useDiskCache: Boolean = true): MarkdownDocument {
+        // Live editor revisions are short lived. Serializing each revision to the
+        // disk cache adds synchronous I/O and JSON work to every debounced edit.
+        val cache = diskCache.takeIf { useDiskCache }
         if (cache != null) {
             cache.get(source)?.let { return it }
         }
@@ -218,6 +220,73 @@ object MarkdownParser {
             spans.add(SyntaxSpan(m.range.first, m.range.last + 1, SyntaxTokenType.LINK))
         }
         return spans
+    }
+
+    /** Recomputes only the changed line range when syntax has no cross-line state. */
+    fun updateSyntaxSpans(previous: String, current: String, previousSpans: List<SyntaxSpan>): List<SyntaxSpan> {
+        if (previous == current) return previousSpans
+        // These constructs can change highlighting on lines beyond the edited line.
+        // Keep the incremental path conservative until the lexer tracks their state.
+        // Cross-line markers are checked in one pass per string instead of ten full scans.
+        if (hasCrossLineSyntaxMarker(previous) || hasCrossLineSyntaxMarker(current) ||
+            // A lone '#'+ws line has no content of its own, so the heading regex's
+            // `\s+` can eat the newline and extend a heading onto an adjacent line.
+            hasEmptyHeadingLine(previous) || hasEmptyHeadingLine(current)
+        ) return computeSyntaxSpans(current)
+
+        var prefix = 0
+        val common = minOf(previous.length, current.length)
+        while (prefix < common && previous[prefix] == current[prefix]) prefix++
+        var suffix = 0
+        while (suffix < previous.length - prefix && suffix < current.length - prefix &&
+            previous[previous.length - suffix - 1] == current[current.length - suffix - 1]
+        ) suffix++
+
+        val oldStart = if (prefix == 0) 0 else previous.lastIndexOf('\n', prefix - 1).let { (it + 1).coerceAtMost(prefix) }
+        val newStart = if (prefix == 0) 0 else current.lastIndexOf('\n', prefix - 1).let { (it + 1).coerceAtMost(prefix) }
+        val oldChangedEnd = previous.length - suffix
+        val newChangedEnd = current.length - suffix
+        val oldEnd = if (oldChangedEnd < previous.length) previous.indexOf('\n', oldChangedEnd).let { if (it < 0) previous.length else it + 1 } else previous.length
+        val newEnd = if (newChangedEnd < current.length) current.indexOf('\n', newChangedEnd).let { if (it < 0) current.length else it + 1 } else current.length
+        val delta = current.length - previous.length
+        val retained = previousSpans.mapNotNull { span ->
+            when {
+                span.end <= oldStart -> span
+                span.start >= oldEnd -> span.copy(start = span.start + delta, end = span.end + delta)
+                else -> null
+            }
+        }
+        val recalculated = computeSyntaxSpans(current.substring(newStart, newEnd)).map {
+            it.copy(start = it.start + newStart, end = it.end + newStart)
+        }
+        return (retained + recalculated).sortedBy { it.start }
+    }
+
+    private fun hasEmptyHeadingLine(source: String): Boolean = HEADING_ONLY_LINE_REGEX.containsMatchIn(source)
+
+    /**
+     * True if [source] contains any construct whose syntax spans can cross line
+     * boundaries: `$$`, fenced ``` / ~~~ , `[[`, or `[^`. `[^` and `[[` matter because
+     * the link regex permits newlines inside its character class; `$$`, ``` , `~~~`
+     * because those blocks are inherently multiline.
+     */
+    private fun hasCrossLineSyntaxMarker(source: String): Boolean {
+        val n = source.length
+        var i = 0
+        while (i < n) {
+            val c = source[i]
+            if (c == '$') {
+                if (i + 1 < n && source[i + 1] == '$') return true
+            } else if (c == '[') {
+                if (i + 1 < n && (source[i + 1] == '[' || source[i + 1] == '^')) return true
+            } else if (c == '`') {
+                if (i + 2 < n && source[i + 1] == '`' && source[i + 2] == '`') return true
+            } else if (c == '~') {
+                if (i + 2 < n && source[i + 1] == '~' && source[i + 2] == '~') return true
+            }
+            i++
+        }
+        return false
     }
 
     fun findMatchingBlockIndices(document: MarkdownDocument, query: String): List<Int> {
@@ -775,6 +844,7 @@ object MarkdownParser {
     private val TASK_CHECKED_REGEX = Regex("""^(\s*(?:>\s*)*[-*+]\s+)\[[xX]](\s*.*)$""")
     private val QUOTE_PREFIX_REGEX = Regex("""^(\s*(?:>\s*)+)""")
     private val SYNTAX_HEADING_REGEX = Regex("""(?m)^#{1,6}\s+.*$""")
+    private val HEADING_ONLY_LINE_REGEX = Regex("""(?m)^#{1,6}[ \t]*$""")
     private val SYNTAX_CODE_REGEX = Regex("""`[^`\n]+`""")
     private val SYNTAX_LATEX_REGEX = Regex("""\$\$[\s\S]*?\$\$|\$[^$\n]+\$""")
     private val SYNTAX_LINK_REGEX = Regex("""\[\[[^\]]+]]|\[\^[^\]]+]""")

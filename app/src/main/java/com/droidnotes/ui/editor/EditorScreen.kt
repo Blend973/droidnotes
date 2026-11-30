@@ -1010,8 +1010,16 @@ private fun RawMarkdownEditorPane(
     modifier: Modifier = Modifier,
 ) {
     val activeOffset = state.findMatches.getOrNull(state.activeMatchIndex) ?: -1
-    val visualTransformation = remember(state.syntaxSpans, state.findQuery, activeOffset) {
-        MarkdownSyntaxVisualTransformation(state.syntaxSpans, state.findQuery, activeOffset)
+    val currentSyntaxSpans = state.syntaxSpans.takeIf { state.syntaxSpansContent == state.contentField.text }.orEmpty()
+    val visualTransformation = remember(currentSyntaxSpans, state.findQuery, activeOffset, state.findMatches) {
+        MarkdownSyntaxVisualTransformation(
+            currentSyntaxSpans,
+            state.findQuery,
+            activeOffset,
+            if (state.findQuery.isBlank()) null else state.findMatches.takeIf {
+                state.findMatchesQuery == state.findQuery.trim() && state.findMatchesContent == state.contentField.text
+            } ?: emptyList(),
+        )
     }
     val fontSize = state.preferences.editorFontSizeSp.sp
     val lineHeight = (state.preferences.editorFontSizeSp * state.preferences.lineSpacingMultiplier).sp
@@ -1116,26 +1124,19 @@ private fun EditorLineNumberGutter(
         )
     }
 
-    // Map visual lines to logical lines so wrapped lines don't increment line numbers
-    val logicalLineMap = remember(textLayout) {
-        if (textLayout == null || textLayout.lineCount <= 0) {
-            emptyMap()
-        } else {
-            val text = textLayout.layoutInput.text.text
-            val map = HashMap<Int, Int>(textLayout.lineCount)
-            var currentLogicalLine = 1
-            for (v in 0 until textLayout.lineCount) {
-                val start = textLayout.getLineStart(v)
-                if (start == 0 || (start - 1 < text.length && text[start - 1] == '\n')) {
-                    map[v] = currentLogicalLine
-                    currentLogicalLine++
-                }
+    // Store newline offsets once. Looking up a visual line's logical number is
+    // then O(log n), without rebuilding a map for every visual line on each edit.
+    val newlineOffsets = remember(textLayout?.layoutInput?.text) {
+        val text = textLayout?.layoutInput?.text?.text.orEmpty()
+        IntArray(text.count { it == '\n' }).also { offsets ->
+            var next = 0
+            text.forEachIndexed { index, char ->
+                if (char == '\n') offsets[next++] = index
             }
-            map
         }
     }
 
-    val totalLogicalLines = (logicalLineMap.values.maxOrNull() ?: 1).coerceAtLeast(1)
+    val totalLogicalLines = (newlineOffsets.size + 1).coerceAtLeast(1)
     val digitCount = totalLogicalLines.toString().length.coerceAtLeast(2)
     val digitsWidthPx = remember(gutterTextStyle, digitCount) {
         textMeasurer.measure("8".repeat(digitCount), style = gutterTextStyle).size.width
@@ -1173,6 +1174,8 @@ private fun EditorLineNumberGutter(
         }
 
         val totalLines = layout.lineCount
+        // Wrapped continuation lines share a logical line; only number logical line starts.
+        val laidOutText = layout.layoutInput.text.text
         val firstVis: Int
         val lastVis: Int
         if (viewportHeightPx > 0f && totalLines > 1) {
@@ -1186,8 +1189,22 @@ private fun EditorLineNumberGutter(
             lastVis = totalLines - 1
         }
 
+        fun logicalLineNumber(charOffset: Int): Int {
+            var low = 0
+            var high = newlineOffsets.size
+            while (low < high) {
+                val mid = (low + high) ushr 1
+                if (newlineOffsets[mid] < charOffset) low = mid + 1 else high = mid
+            }
+            return low + 1
+        }
+
         for (v in firstVis..lastVis) {
-            val logicalNum = logicalLineMap[v] ?: continue
+            val lineStart = layout.getLineStart(v)
+            val isLogicalLineStart = lineStart == 0 ||
+                (lineStart - 1 < laidOutText.length && laidOutText[lineStart - 1] == '\n')
+            if (!isLogicalLineStart) continue
+            val logicalNum = logicalLineNumber(lineStart)
             val measured = gutterLayoutCache.getOrPut(logicalNum) {
                 textMeasurer.measure(
                     text = logicalNum.toString(),

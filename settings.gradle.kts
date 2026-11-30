@@ -12,7 +12,8 @@ pluginManagement {
   }
 }
 
-plugins { id("org.gradle.toolchains.foojay-resolver-convention") version "1.0.0" }
+// Removed org.gradle.toolchains.foojay-resolver-convention: CI could not resolve it,
+// and this project requests no Java toolchain provisioning. Gradle runs on CI's JDK (17+).
 
 dependencyResolutionManagement {
   repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)

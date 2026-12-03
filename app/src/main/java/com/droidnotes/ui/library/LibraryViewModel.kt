@@ -81,7 +81,11 @@ class LibraryViewModel(
     private val selectedNoteIds = MutableStateFlow<Set<String>>(emptySet())
     private val statusMessage = MutableStateFlow<String?>(null)
 
-    private val debouncedSearchQuery = searchQuery.debounce(120L)
+    // Preserve the debounce while typing, but restore the library immediately
+    // when the query is cleared.
+    private val debouncedSearchQuery = searchQuery.debounce { query ->
+        if (query.isBlank()) 0L else 120L
+    }
 
     /** Single shared query: the library previously observed the same full table twice. */
     private val allNotesFlow = repository.observeAllNotes()
@@ -91,12 +95,6 @@ class LibraryViewModel(
             started = SharingStarted.WhileSubscribed(5_000),
             initialValue = emptyList(),
         )
-
-    /** Null means "no search filter"; the UI falls back to [allNotesFlow]. */
-    private val matchedNotesFlow: Flow<List<NoteEntity>?> = debouncedSearchQuery
-        .flatMapLatest { query ->
-            if (query.isBlank()) flowOf(null) else repository.searchNotes(query)
-        }
 
     private data class ComputedLibraryContent(
         val notes: List<NoteSummaryItem>,
@@ -113,87 +111,101 @@ class LibraryViewModel(
         val showLibraryWordCount: Boolean,
     )
 
+    private val filterParamsFlow = combine(
+        debouncedSearchQuery,
+        keywordSearchMode,
+        sortOrderOverride,
+        bookmarkedOnly,
+        selectedTag,
+    ) { q, kwMode, sort, bm, tag ->
+        FilterParams(q, kwMode, sort, bm, tag)
+    }
+
     private val contentFlow = combine(
         allNotesFlow,
-        matchedNotesFlow,
         preferencesRepository.preferences,
-        combine(
-            debouncedSearchQuery,
-            keywordSearchMode,
-            sortOrderOverride,
-            bookmarkedOnly,
-            selectedTag,
-        ) { q, kwMode, sort, bm, tag ->
-            FilterParams(q, kwMode, sort, bm, tag)
-        },
-    ) { allNotes, matched, prefs, params ->
-        val activeSort = params.sort ?: prefs.defaultSortOrder
-        val allTags = allNotes.flatMap { it.tagList() }.distinct().sorted()
-        val trimmedQuery = params.query.trim()
-
-        val sourceNotes = when {
-            params.keywordSearchMode && trimmedQuery.isNotEmpty() -> allNotes.filter { note ->
-                note.title.contains(trimmedQuery, ignoreCase = true) ||
-                    note.content.contains(trimmedQuery, ignoreCase = true)
+        filterParamsFlow,
+    ) { allNotes, prefs, params ->
+        Triple(allNotes, prefs, params)
+    }.flatMapLatest { (allNotes, prefs, params) ->
+        // Keep the query and its matching database result in one flow branch.
+        // A new query cancels the previous search and cannot be combined with
+        // results belonging to that previous query.
+        val matchedNotes: Flow<List<NoteEntity>?> =
+            if (params.query.isBlank() || params.keywordSearchMode) {
+                flowOf(null)
+            } else {
+                repository.searchNotes(params.query)
             }
-            trimmedQuery.isEmpty() -> allNotes
-            else -> matched.orEmpty()
-        }
 
-        val filtered = sourceNotes.asSequence()
-            .filter { !params.bookmarkedOnly || it.isBookmarked }
-            .filter { params.selectedTag == null || params.selectedTag in it.tagList() }
-            .toList()
+        combine(matchedNotes, flowOf(Unit)) { matched, _ ->
+            val activeSort = params.sort ?: prefs.defaultSortOrder
+            val allTags = allNotes.flatMap { it.tagList() }.distinct().sorted()
+            val trimmedQuery = params.query.trim()
 
-        val sorted = when (activeSort) {
-            SortOrder.UPDATED_DESC -> filtered.sortedWith(
-                compareByDescending<NoteEntity> { it.isBookmarked }.thenByDescending { it.updatedAt }
-            )
-            SortOrder.CREATED_DESC -> filtered.sortedWith(
-                compareByDescending<NoteEntity> { it.isBookmarked }.thenByDescending { it.createdAt }
-            )
-            SortOrder.TITLE_ASC -> filtered.sortedWith(
-                compareByDescending<NoteEntity> { it.isBookmarked }.thenBy { it.title.lowercase() }
-            )
-            SortOrder.TITLE_DESC -> filtered.sortedWith(
-                compareByDescending<NoteEntity> { it.isBookmarked }.thenByDescending { it.title.lowercase() }
-            )
-            SortOrder.WORDS_DESC -> filtered.sortedWith(
-                compareByDescending<NoteEntity> { it.isBookmarked }.thenByDescending { it.wordCount }
-            )
-        }
-
-        val items = sorted.map { note ->
-            NoteSummaryItem(
-                note = note,
-                snippet = if (prefs.showNotePreview) extractSnippet(note.content, trimmedQuery) else "",
-                tags = note.tagList(),
-            )
-        }
-
-        val keywordGroups = if (params.keywordSearchMode && trimmedQuery.isNotEmpty()) {
-            sorted.mapNotNull { note ->
-                buildKeywordMatchGroup(note, trimmedQuery)
+            val sourceNotes = when {
+                params.keywordSearchMode && trimmedQuery.isNotEmpty() -> allNotes.filter { note ->
+                    note.title.contains(trimmedQuery, ignoreCase = true) ||
+                        note.content.contains(trimmedQuery, ignoreCase = true)
+                }
+                trimmedQuery.isEmpty() -> allNotes
+                else -> matched.orEmpty()
             }
-        } else {
-            emptyList()
-        }
-        val totalMatches = keywordGroups.sumOf { it.matchCount }
 
-        ComputedLibraryContent(
-            notes = items,
-            visibleIds = items.mapTo(HashSet(items.size)) { it.note.id },
-            keywordResults = keywordGroups,
-            totalKeywordMatches = totalMatches,
-            keywordSearchMode = params.keywordSearchMode,
-            allTags = allTags,
-            query = params.query,
-            sortOrder = activeSort,
-            bookmarkedOnly = params.bookmarkedOnly,
-            selectedTag = params.selectedTag,
-            showNotePreview = prefs.showNotePreview,
-            showLibraryWordCount = prefs.showLibraryWordCount,
-        )
+            val filtered = sourceNotes.asSequence()
+                .filter { !params.bookmarkedOnly || it.isBookmarked }
+                .filter { params.selectedTag == null || params.selectedTag in it.tagList() }
+                .toList()
+
+            val sorted = when (activeSort) {
+                SortOrder.UPDATED_DESC -> filtered.sortedWith(
+                    compareByDescending<NoteEntity> { it.isBookmarked }.thenByDescending { it.updatedAt }
+                )
+                SortOrder.CREATED_DESC -> filtered.sortedWith(
+                    compareByDescending<NoteEntity> { it.isBookmarked }.thenByDescending { it.createdAt }
+                )
+                SortOrder.TITLE_ASC -> filtered.sortedWith(
+                    compareByDescending<NoteEntity> { it.isBookmarked }.thenBy { it.title.lowercase() }
+                )
+                SortOrder.TITLE_DESC -> filtered.sortedWith(
+                    compareByDescending<NoteEntity> { it.isBookmarked }.thenByDescending { it.title.lowercase() }
+                )
+                SortOrder.WORDS_DESC -> filtered.sortedWith(
+                    compareByDescending<NoteEntity> { it.isBookmarked }.thenByDescending { it.wordCount }
+                )
+            }
+
+            val items = sorted.map { note ->
+                NoteSummaryItem(
+                    note = note,
+                    snippet = if (prefs.showNotePreview) extractSnippet(note.content, trimmedQuery) else "",
+                    tags = note.tagList(),
+                )
+            }
+
+            val keywordGroups = if (params.keywordSearchMode && trimmedQuery.isNotEmpty()) {
+                sorted.mapNotNull { note ->
+                    buildKeywordMatchGroup(note, trimmedQuery)
+                }
+            } else {
+                emptyList()
+            }
+
+            ComputedLibraryContent(
+                notes = items,
+                visibleIds = items.mapTo(HashSet(items.size)) { it.note.id },
+                keywordResults = keywordGroups,
+                totalKeywordMatches = keywordGroups.sumOf { it.matchCount },
+                keywordSearchMode = params.keywordSearchMode,
+                allTags = allTags,
+                query = params.query,
+                sortOrder = activeSort,
+                bookmarkedOnly = params.bookmarkedOnly,
+                selectedTag = params.selectedTag,
+                showNotePreview = prefs.showNotePreview,
+                showLibraryWordCount = prefs.showLibraryWordCount,
+            )
+        }
     }.flowOn(Dispatchers.Default)
 
     val uiState: StateFlow<LibraryUiState> = combine(

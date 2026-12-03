@@ -75,6 +75,8 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
@@ -123,6 +125,13 @@ import kotlinx.coroutines.launch
 
 private const val CURSOR_MARKER = "⟦cursor⟧"
 
+private data class EditorInlineSearchHighlight(
+    val query: String = "",
+    val matches: List<Int> = emptyList(),
+    val activeMatchStart: Int = -1,
+    val content: String = "",
+)
+
 @Composable
 fun EditorScreen(
     viewModel: EditorViewModel,
@@ -132,6 +141,47 @@ fun EditorScreen(
     modifier: Modifier = Modifier,
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+
+    // Keep the last valid highlight while the ViewModel calculates matches for
+    // the latest query. Clear immediately when the query is cleared or content
+    // changes, but don't flash the editor between empty and populated results.
+    var inlineSearchHighlight by remember(state.noteId) {
+        mutableStateOf(EditorInlineSearchHighlight())
+    }
+
+    LaunchedEffect(
+        state.noteId,
+        state.findQuery,
+        state.findMatches,
+        state.findMatchesQuery,
+        state.findMatchesContent,
+        state.contentField.text,
+        state.activeMatchIndex,
+    ) {
+        val query = state.findQuery.trim()
+
+        when {
+            query.isEmpty() -> {
+                inlineSearchHighlight = EditorInlineSearchHighlight()
+            }
+
+            state.findMatchesQuery == query &&
+                state.findMatchesContent == state.contentField.text -> {
+                inlineSearchHighlight = EditorInlineSearchHighlight(
+                    query = query,
+                    matches = state.findMatches,
+                    activeMatchStart =
+                        state.findMatches.getOrNull(state.activeMatchIndex) ?: -1,
+                    content = state.contentField.text,
+                )
+            }
+
+            inlineSearchHighlight.content != state.contentField.text -> {
+                inlineSearchHighlight = EditorInlineSearchHighlight()
+            }
+        }
+    }
+
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -751,6 +801,7 @@ fun EditorScreen(
                     when (effectiveMode) {
                         ActivePaneMode.EDIT -> RawMarkdownEditorPane(
                             state = state,
+                            searchHighlight = inlineSearchHighlight,
                             scrollState = editorScrollState,
                             textLayout = editorTextLayout,
                             onTextLayout = { editorTextLayout = it },
@@ -781,6 +832,7 @@ fun EditorScreen(
                         ActivePaneMode.SPLIT -> Row(modifier = Modifier.fillMaxSize()) {
                             RawMarkdownEditorPane(
                                 state = state,
+                                searchHighlight = inlineSearchHighlight,
                                 scrollState = editorScrollState,
                                 textLayout = editorTextLayout,
                                 onTextLayout = { editorTextLayout = it },
@@ -1003,23 +1055,20 @@ private fun ModeChip(
 @Composable
 private fun RawMarkdownEditorPane(
     state: EditorUiState,
+    searchHighlight: EditorInlineSearchHighlight,
     scrollState: ScrollState,
     textLayout: TextLayoutResult?,
     onTextLayout: (TextLayoutResult) -> Unit,
     onContentChange: (TextFieldValue) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val activeOffset = state.findMatches.getOrNull(state.activeMatchIndex) ?: -1
-    val currentSyntaxSpans = state.syntaxSpans.takeIf { state.syntaxSpansContent == state.contentField.text }.orEmpty()
-    val visualTransformation = remember(currentSyntaxSpans, state.findQuery, activeOffset, state.findMatches) {
-        MarkdownSyntaxVisualTransformation(
-            currentSyntaxSpans,
-            state.findQuery,
-            activeOffset,
-            if (state.findQuery.isBlank()) null else state.findMatches.takeIf {
-                state.findMatchesQuery == state.findQuery.trim() && state.findMatchesContent == state.contentField.text
-            } ?: emptyList(),
-        )
+    val currentSyntaxSpans = state.syntaxSpans.takeIf {
+        state.syntaxSpansContent == state.contentField.text
+    }.orEmpty()
+    // Search highlighting is drawn separately. Keep this transformation stable
+    // while the find query and its asynchronous results change.
+    val visualTransformation = remember(currentSyntaxSpans) {
+        MarkdownSyntaxVisualTransformation(currentSyntaxSpans, "")
     }
     val fontSize = state.preferences.editorFontSizeSp.sp
     val lineHeight = (state.preferences.editorFontSizeSp * state.preferences.lineSpacingMultiplier).sp
@@ -1070,7 +1119,51 @@ private fun RawMarkdownEditorPane(
             Box(
                 modifier = Modifier
                     .weight(1f)
-                    .padding(end = 14.dp, start = if (state.preferences.showLineNumbers) 0.dp else 14.dp),
+                    .padding(
+                        end = 14.dp,
+                        start = if (state.preferences.showLineNumbers) 0.dp else 14.dp,
+                    )
+                    .drawBehind {
+                        val layout = textLayout
+                        val highlight = searchHighlight
+
+                        // The offsets are valid only for the exact content snapshot
+                        // used when the ViewModel calculated them.
+                        if (
+                            layout != null &&
+                            highlight.query.isNotEmpty() &&
+                            highlight.content == layout.layoutInput.text.text
+                        ) {
+                            val textLength = layout.layoutInput.text.length
+                            val inactiveColor = Color(0x40FFD54F)
+                            val activeColor = Color(0x66FFB300)
+
+                            highlight.matches.forEach { matchStart ->
+                                if (matchStart < 0 || matchStart >= textLength) {
+                                    return@forEach
+                                }
+
+                                val matchEnd = (matchStart + highlight.query.length)
+                                    .coerceAtMost(textLength)
+                                val color = if (
+                                    matchStart == highlight.activeMatchStart
+                                ) activeColor else inactiveColor
+
+                                // Draw one background rectangle per character.
+                                // This naturally handles wrapped and multi-line matches.
+                                for (offset in matchStart until matchEnd) {
+                                    val bounds = layout.getBoundingBox(offset)
+                                    if (bounds.width > 0f && bounds.height > 0f) {
+                                        drawRect(
+                                            color = color,
+                                            topLeft = Offset(bounds.left, bounds.top),
+                                            size = Size(bounds.width, bounds.height),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    },
             ) {
                 if (state.contentField.text.isEmpty()) {
                     Text(

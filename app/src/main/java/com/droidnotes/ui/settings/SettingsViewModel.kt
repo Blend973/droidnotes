@@ -84,6 +84,10 @@ class SettingsViewModel(
         viewModelScope.launch { preferencesRepository.updateRenderCharts(enabled) }
     }
 
+    fun setShowScrollbars(enabled: Boolean) {
+        viewModelScope.launch { preferencesRepository.updateShowScrollbars(enabled) }
+    }
+
     class Factory(
         private val preferencesRepository: PreferencesRepository,
     ) : ViewModelProvider.Factory {

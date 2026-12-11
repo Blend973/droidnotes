@@ -143,6 +143,14 @@ fun SettingsScreen(
                 onCheckedChange = viewModel::setShowLineNumbers,
                 testTag = "toggle_line_numbers",
             )
+            HorizontalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outline)
+            ToggleRow(
+                title = "Show scrollbars",
+                subtitle = "Display scroll indicators in the editor, preview, and Markdown tools",
+                checked = prefs.showScrollbars,
+                onCheckedChange = viewModel::setShowScrollbars,
+                testTag = "toggle_scrollbars",
+            )
         }
 
         // Notes List

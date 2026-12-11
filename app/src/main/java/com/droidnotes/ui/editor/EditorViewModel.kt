@@ -471,6 +471,10 @@ class EditorViewModel(
 
     fun addQuoteItem() = applyToolbarOp { MarkdownTextOps.addQuoteItem(it) }
 
+    fun setMarkdownToolOrder(order: List<String>) {
+        viewModelScope.launch { preferencesRepository.updateMarkdownToolOrder(order) }
+    }
+
     fun setPaneMode(mode: ActivePaneMode) {
         draft.update { it.copy(paneOverride = mode) }
     }

@@ -8,12 +8,14 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -76,6 +78,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
@@ -93,6 +96,7 @@ import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
@@ -121,6 +125,7 @@ import com.droidnotes.export.safeFileName
 import com.droidnotes.markdown.MarkdownBlock
 import com.droidnotes.markdown.MarkdownPreview
 import com.droidnotes.markdown.MarkdownSyntaxVisualTransformation
+import com.droidnotes.ui.components.HorizontalScrollIndicator
 import com.droidnotes.ui.components.NoIndication
 import com.droidnotes.ui.components.OledConfirmDialog
 import com.droidnotes.ui.components.OledPopupMenu
@@ -872,6 +877,7 @@ fun EditorScreen(
                                 }
                             },
                             listState = previewListState,
+                            showScrollbar = state.preferences.showScrollbars,
                             onEditBlock = { editingBlock = it },
                             modifier = Modifier.fillMaxSize(),
                         )
@@ -907,6 +913,7 @@ fun EditorScreen(
                                     }
                                 },
                                 listState = previewListState,
+                                showScrollbar = state.preferences.showScrollbars,
                                 onEditBlock = { editingBlock = it },
                                 modifier = Modifier
                                     .weight(1f)
@@ -946,6 +953,9 @@ fun EditorScreen(
                             goToLineInput = ""
                             showGoToLineDialog = true
                         },
+                        showScrollbars = state.preferences.showScrollbars,
+                        toolOrder = state.preferences.markdownToolOrder,
+                        onToolOrderChange = viewModel::setMarkdownToolOrder,
                     )
                 }
             }
@@ -1350,13 +1360,14 @@ private fun RawMarkdownEditorPane(
             }
         }
 
-        if (scrollState.maxValue > 0) {
+        if (state.preferences.showScrollbars && scrollState.maxValue > 0) {
             VerticalScrollIndicator(
                 progress = { scrollState.value.toFloat() / scrollState.maxValue },
                 thumbFraction = {
                     scrollState.viewportSize.toFloat() /
                         (scrollState.viewportSize + scrollState.maxValue).coerceAtLeast(1)
                 },
+                isScrolling = { scrollState.isScrollInProgress },
                 onScrollToFraction = { fraction ->
                     scrollState.scrollTo((scrollState.maxValue * fraction).toInt())
                 },
@@ -1489,6 +1500,14 @@ private fun EditorLineNumberGutter(
     }
 }
 
+private data class MarkdownTool(
+    val id: String,
+    val label: String,
+    val onClick: () -> Unit,
+    val bold: Boolean = false,
+    val enabled: Boolean = true,
+)
+
 @Composable
 private fun MarkdownFormattingBar(
     tabSpaces: String,
@@ -1510,66 +1529,183 @@ private fun MarkdownFormattingBar(
     onOpenWikiPicker: () -> Unit,
     onPickImage: () -> Unit,
     onJumpToLine: () -> Unit,
+    showScrollbars: Boolean,
+    toolOrder: List<String>,
+    onToolOrderChange: (List<String>) -> Unit,
 ) {
+    var arrangeTools by remember { mutableStateOf(false) }
+    val scrollState = rememberScrollState()
+    var localOrder by remember(toolOrder) { mutableStateOf(toolOrder) }
+    val currentToolOrder by rememberUpdatedState(toolOrder)
+    val currentOrder = localOrder
+
+    val tools = remember(tabSpaces, canUndo, canRedo, onUndo, onRedo, onAddBulletItem, onAddNumberedItem,
+        onIndent, onUnindent, onAddQuoteItem, onMoveLineUp, onMoveLineDown, onRemoveLine,
+        onDeleteParagraph, onInsertSnippet, onWrapSelection, onOpenWikiPicker, onPickImage, onJumpToLine) {
+        listOf(
+            MarkdownTool("undo", "Undo", onUndo, enabled = canUndo),
+            MarkdownTool("redo", "Redo", onRedo, enabled = canRedo),
+            MarkdownTool("tab", "Tab") { onInsertSnippet(tabSpaces, null) },
+            MarkdownTool("bullet", "• List", onAddBulletItem),
+            MarkdownTool("numbered", "1. List", onAddNumberedItem),
+            MarkdownTool("indent", "Indent", onIndent),
+            MarkdownTool("unindent", "Unindent", onUnindent),
+            MarkdownTool("quote", "> Quote", onAddQuoteItem),
+            MarkdownTool("move_up", "↑ Line", onMoveLineUp),
+            MarkdownTool("move_down", "↓ Line", onMoveLineDown),
+            MarkdownTool("delete_line", "Del Line", onRemoveLine),
+            MarkdownTool("delete_paragraph", "Del ¶", onDeleteParagraph),
+            MarkdownTool("heading1", "H1") { onInsertSnippet("\n# ", null) },
+            MarkdownTool("heading2", "H2") { onInsertSnippet("\n## ", null) },
+            MarkdownTool("bold", "B", { onWrapSelection("**", "**", "") }, bold = true),
+            MarkdownTool("italic", "I") { onWrapSelection("*", "*", "") },
+            MarkdownTool("highlight", "==") { onWrapSelection("==", "==", "") },
+            MarkdownTool("inline_code", "`Code`") { onWrapSelection("`", "`", "") },
+            MarkdownTool("code_block", "```") { onInsertSnippet("\n```\n${CURSOR_MARKER}\n```\n", CURSOR_MARKER) },
+            MarkdownTool("task", "Task") { onInsertSnippet("\n- [ ] ", null) },
+            MarkdownTool("table", "Table") { onInsertSnippet("\n| ${CURSOR_MARKER} |  |\n| --- | --- |\n", CURSOR_MARKER) },
+            MarkdownTool("math_inline", "\$Math\$") { onWrapSelection("\$", "\$", "") },
+            MarkdownTool("math_block", "\$\$Block\$\$") { onInsertSnippet("\n\$\$\n${CURSOR_MARKER}\n\$\$\n", CURSOR_MARKER) },
+            MarkdownTool("link", "Link") { onWrapSelection("[", "]()", "") },
+            MarkdownTool("wiki", "[[Wiki]]") { onOpenWikiPicker() },
+            MarkdownTool("citation", "[^Cite]") { onInsertSnippet("[^1]\n\n[^1]: ${CURSOR_MARKER}", CURSOR_MARKER) },
+            MarkdownTool("chart", "Chart") { onInsertSnippet("\n```chart\n${CURSOR_MARKER}\n```\n", CURSOR_MARKER) },
+            MarkdownTool("diagram", "Diagram") { onInsertSnippet("\n```diagram\n${CURSOR_MARKER}\n```\n", CURSOR_MARKER) },
+            MarkdownTool("go_to_line", "Go to line", onJumpToLine),
+        )
+    }
+    val imageTool = remember(onPickImage) { MarkdownTool("image", "Image", onPickImage) }
+    val allTools = remember(tools, imageTool) { tools + imageTool }
+    val toolsById = remember(allTools) { allTools.associateBy(MarkdownTool::id) }
+    val orderedTools = remember(allTools, currentOrder) {
+        val defaults = allTools.map(MarkdownTool::id)
+        val validOrder = currentOrder.filter { it in toolsById }
+        (validOrder + defaults.filterNot { it in validOrder }).mapNotNull(toolsById::get)
+    }
+
     CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
-        Row(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(Color(0xFF0A0A0A))
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 10.dp, vertical = 2.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
+                .background(Color(0xFF0A0A0A)),
         ) {
-            ToolbarChip("Undo", enabled = canUndo, onClick = onUndo)
-            ToolbarChip("Redo", enabled = canRedo, onClick = onRedo)
-            ToolbarChip("Tab") { onInsertSnippet(tabSpaces, null) }
-            ToolbarChip("• List", onClick = onAddBulletItem)
-            ToolbarChip("1. List", onClick = onAddNumberedItem)
-            ToolbarChip("Indent", onClick = onIndent)
-            ToolbarChip("Unindent", onClick = onUnindent)
-            ToolbarChip("> Quote", onClick = onAddQuoteItem)
-            ToolbarChip("↑ Line", onClick = onMoveLineUp)
-            ToolbarChip("↓ Line", onClick = onMoveLineDown)
-            ToolbarChip("Del Line", onClick = onRemoveLine)
-            ToolbarChip("Del ¶", onClick = onDeleteParagraph)
-            ToolbarChip("H1") { onInsertSnippet("\n# ", null) }
-            ToolbarChip("H2") { onInsertSnippet("\n## ", null) }
-            ToolbarChip("B", bold = true) { onWrapSelection("**", "**", "") }
-            ToolbarChip("I") { onWrapSelection("*", "*", "") }
-            ToolbarChip("==") { onWrapSelection("==", "==", "") }
-            ToolbarChip("`Code`") { onWrapSelection("`", "`", "") }
-            // Block templates start empty; the marker places the caret inside the block.
-            ToolbarChip("```") {
-                onInsertSnippet("\n```\n${CURSOR_MARKER}\n```\n", CURSOR_MARKER)
+            Row(
+                modifier = Modifier.fillMaxWidth().height(30.dp).padding(start = 10.dp, end = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                if (showScrollbars && scrollState.maxValue > 0) {
+                    HorizontalScrollIndicator(
+                        progress = { scrollState.value.toFloat() / scrollState.maxValue.coerceAtLeast(1) },
+                        thumbFraction = {
+                            scrollState.viewportSize.toFloat() /
+                                (scrollState.viewportSize + scrollState.maxValue).coerceAtLeast(1)
+                        },
+                        isScrolling = { scrollState.isScrollInProgress },
+                        onScrollToFraction = { fraction ->
+                            scrollState.scrollTo((fraction * scrollState.maxValue).toInt())
+                        },
+                        modifier = Modifier.weight(1f).fillMaxHeight().padding(end = 8.dp),
+                        testTag = "markdown_tools_scrollbar",
+                    )
+                } else {
+                    Spacer(Modifier.weight(1f))
+                }
+                Box(
+                    modifier = Modifier
+                        .clickable(
+                            interactionSource = null,
+                            indication = NoIndication,
+                            onClick = {
+                                if (arrangeTools) {
+                                    onToolOrderChange(localOrder)
+                                    arrangeTools = false
+                                } else {
+                                    localOrder = currentToolOrder
+                                    arrangeTools = true
+                                }
+                            },
+                        )
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = if (arrangeTools) "Done" else "Arrange",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = Color.White,
+                    )
+                }
             }
-            ToolbarChip("Task") { onInsertSnippet("\n- [ ] ", null) }
-            ToolbarChip("Table") {
-                onInsertSnippet("\n| ${CURSOR_MARKER} |  |\n| --- | --- |\n", CURSOR_MARKER)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(scrollState)
+                    .padding(horizontal = 10.dp, vertical = 2.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                orderedTools.forEachIndexed { index, tool ->
+                    if (arrangeTools) {
+                        ReorderableToolbarChip(
+                            tool = tool,
+                            onMove = { delta ->
+                                val target = (index + delta).coerceIn(0, orderedTools.lastIndex)
+                                if (target != index) {
+                                    val moved = orderedTools.map(MarkdownTool::id).toMutableList()
+                                    val id = moved.removeAt(index)
+                                    moved.add(target, id)
+                                    localOrder = moved
+                                }
+                            },
+                        )
+                    } else if (tool.id == imageTool.id) {
+                        ToolbarIconChip(
+                            icon = Icons.Outlined.Image,
+                            contentDescription = "Insert image",
+                            testTag = "toolbar_pick_image",
+                            onClick = tool.onClick,
+                        )
+                    } else {
+                        ToolbarChip(tool.label, bold = tool.bold, enabled = tool.enabled, onClick = tool.onClick)
+                    }
+                }
             }
-            ToolbarChip("\$Math\$") { onWrapSelection("$", "$", "") }
-            ToolbarChip("\$\$Block\$\$") {
-                onInsertSnippet("\n$$\n${CURSOR_MARKER}\n$$\n", CURSOR_MARKER)
-            }
-            ToolbarChip("Link") { onWrapSelection("[", "]()", "") }
-            ToolbarChip("[[Wiki]]") { onOpenWikiPicker() }
-            ToolbarChip("[^Cite]") {
-                onInsertSnippet("[^1]\n\n[^1]: ${CURSOR_MARKER}", CURSOR_MARKER)
-            }
-            ToolbarChip("Chart") {
-                onInsertSnippet("\n```chart\n${CURSOR_MARKER}\n```\n", CURSOR_MARKER)
-            }
-            ToolbarChip("Diagram") {
-                onInsertSnippet("\n```diagram\n${CURSOR_MARKER}\n```\n", CURSOR_MARKER)
-            }
-            ToolbarChip("Go to line", onClick = onJumpToLine)
-            ToolbarIconChip(
-                icon = Icons.Outlined.Image,
-                contentDescription = "Insert image",
-                testTag = "toolbar_pick_image",
-                onClick = onPickImage,
-            )
         }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun ReorderableToolbarChip(
+    tool: MarkdownTool,
+    onMove: (Int) -> Unit,
+) {
+    val currentOnMove by rememberUpdatedState(onMove)
+    Row(
+        modifier = Modifier
+            .height(48.dp)
+            .pointerInput(Unit) {
+                var dragAccumulator = 0f
+                detectDragGesturesAfterLongPress(
+                    onDragStart = { dragAccumulator = 0f },
+                    onDragEnd = { dragAccumulator = 0f },
+                    onDragCancel = { dragAccumulator = 0f },
+                ) { change, dragAmount ->
+                    change.consume()
+                    dragAccumulator += dragAmount.x
+                    val threshold = 56.dp.toPx()
+                    if (kotlin.math.abs(dragAccumulator) >= threshold) {
+                        val direction = if (dragAccumulator > 0f) 1 else -1
+                        currentOnMove(direction)
+                        dragAccumulator -= direction * threshold
+                    }
+                }
+            },
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Text("⠿", style = MaterialTheme.typography.labelMedium, color = Color(0xFF8A8A8A))
+        ToolbarChip(tool.label, bold = tool.bold, enabled = false, onClick = {})
     }
 }
 

@@ -32,6 +32,8 @@ class PreferencesRepository(private val context: Context) {
         val DEFAULT_VIEW_MODE = stringPreferencesKey("default_view_mode")
         val RENDER_LATEX = booleanPreferencesKey("render_latex")
         val RENDER_CHARTS = booleanPreferencesKey("render_charts")
+        val SHOW_SCROLLBARS = booleanPreferencesKey("show_scrollbars")
+        val MARKDOWN_TOOL_ORDER = stringPreferencesKey("markdown_tool_order")
         val DEFAULT_SORT = stringPreferencesKey("default_sort")
     }
 
@@ -53,6 +55,11 @@ class PreferencesRepository(private val context: Context) {
             } ?: EditorViewMode.EDIT,
             renderLatex = prefs[Keys.RENDER_LATEX] ?: true,
             renderCharts = prefs[Keys.RENDER_CHARTS] ?: true,
+            showScrollbars = prefs[Keys.SHOW_SCROLLBARS] ?: true,
+            markdownToolOrder = prefs[Keys.MARKDOWN_TOOL_ORDER]
+                ?.split(',')
+                ?.filter(String::isNotBlank)
+                .orEmpty(),
             defaultSortOrder = prefs[Keys.DEFAULT_SORT]?.let { name ->
                 SortOrder.entries.firstOrNull { it.name == name }
             } ?: SortOrder.UPDATED_DESC,
@@ -113,6 +120,14 @@ class PreferencesRepository(private val context: Context) {
 
     suspend fun updateRenderCharts(enabled: Boolean) {
         context.dataStore.edit { it[Keys.RENDER_CHARTS] = enabled }
+    }
+
+    suspend fun updateShowScrollbars(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.SHOW_SCROLLBARS] = enabled }
+    }
+
+    suspend fun updateMarkdownToolOrder(order: List<String>) {
+        context.dataStore.edit { it[Keys.MARKDOWN_TOOL_ORDER] = order.distinct().joinToString(",") }
     }
 
     suspend fun updateDefaultSortOrder(sort: SortOrder) {

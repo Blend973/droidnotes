@@ -41,10 +41,12 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -88,6 +90,7 @@ import com.droidnotes.data.repo.NotesRepository
 import com.droidnotes.ui.components.VerticalScrollIndicator
 import com.droidnotes.ui.theme.JetBrainsMonoFamily
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -103,6 +106,7 @@ fun MarkdownPreview(
     onTagClick: (String) -> Unit,
     modifier: Modifier = Modifier,
     listState: LazyListState = rememberLazyListState(),
+    showScrollbar: Boolean = true,
     onEditBlock: ((MarkdownBlock) -> Unit)? = null,
 ) {
     val scope = rememberCoroutineScope()
@@ -168,29 +172,49 @@ fun MarkdownPreview(
             }
         }
 
-        val scrollMetrics = remember(listState) {
+        var averageBlockHeightPx by remember(listState, document.blocks.size) { mutableStateOf<Float?>(null) }
+        LaunchedEffect(listState, document.blocks.size) {
+            val initialItems = snapshotFlow {
+                listState.layoutInfo.visibleItemsInfo
+                    .filter { it.index < document.blocks.size }
+                    .map { it.size }
+            }.first { it.isNotEmpty() }
+            averageBlockHeightPx = initialItems.average().toFloat()
+        }
+        val scrollMetrics = remember(listState, document.blocks.size, averageBlockHeightPx) {
             derivedStateOf {
-                val layoutInfo = listState.layoutInfo
-                val totalItems = layoutInfo.totalItemsCount
-                val visibleItems = layoutInfo.visibleItemsInfo.size.coerceAtLeast(1)
-                val maxScroll = (totalItems - visibleItems).coerceAtLeast(1)
-                val progress = if (totalItems <= visibleItems) {
-                    0f
-                } else {
-                    (listState.firstVisibleItemIndex.toFloat() / maxScroll).coerceIn(0f, 1f)
+                val itemCount = listState.layoutInfo.totalItemsCount.coerceAtLeast(1)
+                val averageHeight = (averageBlockHeightPx ?: 1f).coerceAtLeast(1f)
+                val contentHeight = itemCount * averageHeight
+                val viewportHeight = listState.layoutInfo.viewportSize.height.toFloat()
+                val maxScroll = (contentHeight - viewportHeight).coerceAtLeast(1f)
+                val currentScroll = (listState.firstVisibleItemIndex * averageHeight) +
+                    listState.firstVisibleItemScrollOffset
+                val lastVisibleItem = listState.layoutInfo.visibleItemsInfo.lastOrNull()
+                val reachedEnd = lastVisibleItem?.index == itemCount - 1 &&
+                    lastVisibleItem.offset + lastVisibleItem.size <= listState.layoutInfo.viewportEndOffset
+                val progress = when {
+                    listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset == 0 -> 0f
+                    reachedEnd -> 1f
+                    else -> (currentScroll / maxScroll).coerceIn(0f, 1f)
                 }
-                progress to (visibleItems.toFloat() / totalItems.coerceAtLeast(1)).coerceIn(0.05f, 1f)
+                val thumbFraction = (viewportHeight / contentHeight).coerceIn(0.05f, 1f)
+                progress to thumbFraction
             }
         }
-        if (document.blocks.size > 1) {
+        val isScrolling = { listState.isScrollInProgress }
+        if (showScrollbar && document.blocks.size > 1) {
             VerticalScrollIndicator(
                 progress = { scrollMetrics.value.first },
                 thumbFraction = { scrollMetrics.value.second },
+                isScrolling = isScrolling,
                 onScrollToFraction = { fraction ->
-                    val totalItems = listState.layoutInfo.totalItemsCount.coerceAtLeast(1)
-                    val visibleItems = listState.layoutInfo.visibleItemsInfo.size.coerceAtLeast(1)
-                    val maxScroll = (totalItems - visibleItems).coerceAtLeast(1)
-                    val target = (fraction * maxScroll).toInt().coerceIn(0, totalItems - 1)
+                    val lastIndex = (listState.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)
+                    val target = when {
+                        fraction <= 0f -> 0
+                        fraction >= 1f -> lastIndex
+                        else -> (fraction * lastIndex).toInt().coerceIn(0, lastIndex)
+                    }
                     listState.scrollToItem(target)
                 },
                 modifier = Modifier

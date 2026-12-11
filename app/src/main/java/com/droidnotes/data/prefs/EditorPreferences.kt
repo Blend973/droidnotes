@@ -18,5 +18,7 @@ data class EditorPreferences(
     val defaultViewMode: EditorViewMode = EditorViewMode.EDIT,
     val renderLatex: Boolean = true,
     val renderCharts: Boolean = true,
+    val showScrollbars: Boolean = true,
+    val markdownToolOrder: List<String> = emptyList(),
     val defaultSortOrder: SortOrder = SortOrder.UPDATED_DESC,
 )

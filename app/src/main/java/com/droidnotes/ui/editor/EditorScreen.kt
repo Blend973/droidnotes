@@ -16,6 +16,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -30,12 +31,14 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
@@ -86,6 +89,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.PointerInputChange
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
@@ -201,6 +206,9 @@ fun EditorScreen(
     val lifecycleOwner = LocalLifecycleOwner.current
 
     var showMoreMenu by remember { mutableStateOf(false) }
+    // Arranging Markdown tools is toggled from the top overflow (⋮) menu, so
+    // the flag is hoisted here instead of living inside MarkdownFormattingBar.
+    var arrangeMarkdownTools by remember { mutableStateOf(false) }
     var showWikiPicker by remember { mutableStateOf(false) }
     var editingBlock by remember { mutableStateOf<MarkdownBlock?>(null) }
     var confirmDiscardDialog by remember { mutableStateOf(false) }
@@ -374,6 +382,15 @@ fun EditorScreen(
                 state.activePaneMode
             }
 
+            // The formatting bar is not composed in Preview, so an in-progress
+            // arrange session (and its unsaved local order) cannot survive the
+            // switch; reset the hoisted flag instead of resuming it later.
+            LaunchedEffect(effectiveMode) {
+                if (effectiveMode == ActivePaneMode.PREVIEW) {
+                    arrangeMarkdownTools = false
+                }
+            }
+
             Column(modifier = Modifier.fillMaxSize()) {
                 // Top Bar
                 Row(
@@ -540,6 +557,20 @@ fun EditorScreen(
                                 },
                                 testTag = "menu_smart_paste",
                             )
+                            if (effectiveMode != ActivePaneMode.PREVIEW) {
+                                OledPopupMenuItem(
+                                    text = if (arrangeMarkdownTools) {
+                                        "Done Arranging Tools"
+                                    } else {
+                                        "Arrange Markdown Tools"
+                                    },
+                                    onClick = {
+                                        showMoreMenu = false
+                                        arrangeMarkdownTools = !arrangeMarkdownTools
+                                    },
+                                    testTag = "menu_arrange_tools",
+                                )
+                            }
                             HorizontalDivider(color = MaterialTheme.colorScheme.outline)
                             OledPopupMenuItem(
                                 text = "Export Markdown (.md)",
@@ -957,6 +988,7 @@ fun EditorScreen(
                         showScrollbars = state.preferences.showScrollbars,
                         toolOrder = state.preferences.markdownToolOrder,
                         onToolOrderChange = viewModel::setMarkdownToolOrder,
+                        arrangeTools = arrangeMarkdownTools,
                     )
                 }
             }
@@ -1533,12 +1565,46 @@ private fun MarkdownFormattingBar(
     showScrollbars: Boolean,
     toolOrder: List<String>,
     onToolOrderChange: (List<String>) -> Unit,
+    // Hoisted from EditorScreen: toggled via the top overflow (⋮) menu item
+    // ("Arrange Markdown Tools" / "Done Arranging Tools").
+    arrangeTools: Boolean,
 ) {
-    var arrangeTools by remember { mutableStateOf(false) }
     val scrollState = rememberScrollState()
-    var localOrder by remember(toolOrder) { mutableStateOf(toolOrder) }
-    val currentToolOrder by rememberUpdatedState(toolOrder)
-    val currentOrder = localOrder
+    val arrangeListState = rememberLazyListState()
+    // Explicit MutableState objects (not delegated vars) for everything the
+    // drag gesture and the auto-scroll/settle effects read and write: the
+    // objects are stable, so handlers captured by pointerInput/effects
+    // always see current values instead of a composition-time snapshot.
+    val localOrderState = remember(toolOrder) { mutableStateOf(toolOrder) }
+    val currentToolOrderState = rememberUpdatedState(toolOrder)
+    val currentOrder = localOrderState.value
+    val draggedIdState = remember { mutableStateOf<String?>(null) }
+    val isDragActiveState = remember { mutableStateOf(false) }
+    val dragOffsetPxState = remember { mutableStateOf(0f) }
+    val dragPointerXState = remember { mutableStateOf(0f) }
+    val dragStartOrderState = remember { mutableStateOf<List<String>?>(null) }
+    val wasArrangingState = remember { mutableStateOf(false) }
+    val density = LocalDensity.current
+    val toolbarItemSpacingPx = with(density) { 8.dp.toPx() }
+    val autoScrollEdgePx = with(density) { 56.dp.toPx() }
+    val autoScrollMaxDeltaPx = with(density) { 16.dp.toPx() }
+
+    // Enter/leave arrange mode (toggled from the top overflow menu): entering
+    // restarts from the persisted order; leaving persists the local order and
+    // clears any in-flight drag, mirroring the removed in-bar Arrange/Done button.
+    LaunchedEffect(arrangeTools) {
+        if (arrangeTools) {
+            localOrderState.value = currentToolOrderState.value
+            wasArrangingState.value = true
+        } else if (wasArrangingState.value) {
+            wasArrangingState.value = false
+            onToolOrderChange(localOrderState.value)
+            draggedIdState.value = null
+            isDragActiveState.value = false
+            dragOffsetPxState.value = 0f
+            dragStartOrderState.value = null
+        }
+    }
 
     val tools = remember(tabSpaces, canUndo, canRedo, onUndo, onRedo, onAddBulletItem, onAddNumberedItem,
         onIndent, onUnindent, onAddQuoteItem, onMoveLineUp, onMoveLineDown, onRemoveLine,
@@ -1584,18 +1650,218 @@ private fun MarkdownFormattingBar(
         (validOrder + defaults.filterNot { it in validOrder }).mapNotNull(toolsById::get)
     }
 
+    // --- Drag-to-arrange machinery (arrange mode only; see ToolbarReorder.kt) ---
+    // All of these read/write the stable MutableState objects above, never a
+    // composition-captured copy of the order, so the long-lived gesture
+    // detector and effects cannot act on a stale order mid-drag.
+    val allToolsState = rememberUpdatedState(allTools)
+
+    fun effectiveOrderIds(): List<String> {
+        val defaults = allToolsState.value.map(MarkdownTool::id)
+        val defaultIds = defaults.toSet()
+        val valid = localOrderState.value.filter { it in defaultIds }.distinct()
+        return valid + defaults.filterNot { it in valid }
+    }
+
+    fun visibleToolbarBounds(): List<ToolbarItemBounds> =
+        arrangeListState.layoutInfo.visibleItemsInfo.map { item ->
+            ToolbarItemBounds(
+                id = item.key.toString(),
+                index = item.index,
+                offsetPx = item.offset.toFloat(),
+                sizePx = item.size.toFloat(),
+            )
+        }
+
+    fun moveDraggedItemIfNeeded() {
+        val draggedId = draggedIdState.value ?: return
+        val bounds = visibleToolbarBounds()
+        val dragged = bounds.firstOrNull { it.id == draggedId } ?: return
+        val visualCenterPx = dragged.offsetPx + dragOffsetPxState.value + dragged.sizePx / 2f
+        val target = toolbarDragTarget(bounds, draggedId, visualCenterPx) ?: return
+
+        val ids = effectiveOrderIds()
+        val fromIndex = ids.indexOf(draggedId)
+        val toIndex = ids.indexOf(target.id)
+        if (fromIndex < 0 || toIndex < 0 || fromIndex == toIndex) return
+
+        val movingRight = toIndex > fromIndex
+        val crossedSizesPx = bounds.filter { itemBounds ->
+            if (movingRight) {
+                itemBounds.index in (fromIndex + 1)..toIndex
+            } else {
+                itemBounds.index in toIndex until fromIndex
+            }
+        }.map { it.sizePx }
+        // Keep the chip exactly under the finger across the slot change.
+        dragOffsetPxState.value = adjustToolbarDragOffset(
+            dragOffsetPx = dragOffsetPxState.value,
+            crossedItemSizesPx = crossedSizesPx,
+            itemSpacingPx = toolbarItemSpacingPx,
+            movingRight = movingRight,
+        )
+        localOrderState.value = moveToolbarItem(ids, draggedId, toIndex)
+    }
+
+    fun startToolbarDrag(itemId: String, pointerOffsetInItemPx: Float) {
+        dragStartOrderState.value = effectiveOrderIds()
+        draggedIdState.value = itemId
+        isDragActiveState.value = true
+        dragOffsetPxState.value = 0f
+        val itemOffsetPx = arrangeListState.layoutInfo.visibleItemsInfo
+            .firstOrNull { it.key == itemId }?.offset?.toFloat() ?: 0f
+        dragPointerXState.value = itemOffsetPx + pointerOffsetInItemPx
+    }
+
+    fun dragToolbarItem(change: PointerInputChange, dragAmount: Offset) {
+        val draggedId = draggedIdState.value ?: return
+        dragOffsetPxState.value += dragAmount.x
+        val draggedInfo = arrangeListState.layoutInfo.visibleItemsInfo
+            .firstOrNull { it.key == draggedId }
+        if (draggedInfo != null) {
+            dragPointerXState.value = draggedInfo.offset + change.position.x
+        }
+        moveDraggedItemIfNeeded()
+    }
+
+    fun endToolbarDrag() {
+        isDragActiveState.value = false
+    }
+
+    fun cancelToolbarDrag() {
+        // A cancelled drag (e.g. the gesture was taken away) restores the
+        // order from before the drag instead of leaving a partial move.
+        dragStartOrderState.value?.let { localOrderState.value = it }
+        isDragActiveState.value = false
+    }
+
+    // Edge auto-scroll while dragging, so tools beyond the viewport are
+    // reachable: every frame the dragged chip (or the pointer) is inside the
+    // edge zone, scroll by a proportional amount and compensate the drag
+    // offset by the consumed distance so the chip stays under the finger.
+    LaunchedEffect(draggedIdState.value) {
+        if (draggedIdState.value == null) return@LaunchedEffect
+        while (draggedIdState.value != null) {
+            withFrameNanos {}
+            if (!isDragActiveState.value) break
+            val dragged = visibleToolbarBounds()
+                .firstOrNull { it.id == draggedIdState.value } ?: continue
+            val visualLeftPx = dragged.offsetPx + dragOffsetPxState.value
+            val deltaPx = toolbarAutoScrollDeltaPx(
+                visualLeftPx = visualLeftPx,
+                visualRightPx = visualLeftPx + dragged.sizePx,
+                pointerXPx = dragPointerXState.value,
+                viewportWidthPx = arrangeListState.layoutInfo.viewportSize.width.toFloat(),
+                edgeZonePx = autoScrollEdgePx,
+                maxDeltaPx = autoScrollMaxDeltaPx,
+            )
+            if (deltaPx != 0f) {
+                val consumedPx = arrangeListState.scrollBy(deltaPx)
+                if (consumedPx != 0f) {
+                    dragOffsetPxState.value += consumedPx
+                    moveDraggedItemIfNeeded()
+                }
+            }
+        }
+    }
+
+    // On release, animate the remaining drag offset back into the item's
+    // (already final) slot instead of snapping, then end the drag. Neighbour
+    // displacement is handled by Modifier.animateItem() in the LazyRow.
+    LaunchedEffect(draggedIdState.value, isDragActiveState.value) {
+        if (draggedIdState.value == null || isDragActiveState.value) return@LaunchedEffect
+        val startOffsetPx = dragOffsetPxState.value
+        if (startOffsetPx != 0f) {
+            var startNanos = -1L
+            var currentOffsetPx = startOffsetPx
+            while (currentOffsetPx != 0f) {
+                currentOffsetPx = withFrameNanos { frameNanos ->
+                    if (startNanos < 0L) startNanos = frameNanos
+                    val progress = ((frameNanos - startNanos).toDouble() / 1_000_000.0 / 150.0)
+                        .coerceIn(0.0, 1.0)
+                    val eased = 1.0 - (1.0 - progress) * (1.0 - progress)
+                    if (progress >= 1.0) 0f else (startOffsetPx * (1.0 - eased)).toFloat()
+                }
+                dragOffsetPxState.value = currentOffsetPx
+            }
+        }
+        draggedIdState.value = null
+        dragStartOrderState.value = null
+    }
+
     CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(Color(0xFF0A0A0A)),
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth().height(30.dp).padding(start = 10.dp, end = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                if (showScrollbars && scrollState.maxValue > 0) {
+            // Height restored to the pre-header layout (before the 30dp
+            // scrollbar/Arrange header row was added): 48dp chips + 2dp
+            // vertical padding = 52dp total. The scrollbar overlays the 8dp
+            // strip above the visual chips (2dp row padding + 6dp chip
+            // padding) instead of occupying its own row above the tools.
+            Box(modifier = Modifier.fillMaxWidth()) {
+                if (!arrangeTools) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(scrollState)
+                            .padding(horizontal = 10.dp, vertical = 2.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        orderedTools.forEach { tool ->
+                            if (tool.id == imageTool.id) {
+                                ToolbarIconChip(
+                                    icon = Icons.Outlined.Image,
+                                    contentDescription = "Insert image",
+                                    testTag = "toolbar_pick_image",
+                                    onClick = tool.onClick,
+                                )
+                            } else {
+                                ToolbarChip(tool.label, bold = tool.bold, enabled = tool.enabled, onClick = tool.onClick)
+                            }
+                        }
+                    }
+                } else {
+                    // Drag-to-arrange surface: a keyed LazyRow, long-press-dragged with
+                    // the chip following the finger (see ReorderableToolbarChip and the
+                    // drag machinery above). This replaces dragging inside the normal
+                    // horizontally-scrolling Row, where the gesture fought the parent
+                    // scroll, the chip did not follow the finger between fixed-threshold
+                    // steps, and off-screen tools could not be reached. Scrolling is
+                    // locked only while a chip is dragged/settling; the edge auto-scroll
+                    // effect above covers reaching off-screen tools mid-drag.
+                    LazyRow(
+                        state = arrangeListState,
+                        modifier = Modifier.fillMaxWidth(),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        userScrollEnabled = draggedIdState.value == null,
+                    ) {
+                        items(orderedTools, key = { tool -> tool.id }) { tool ->
+                            val isDragged = tool.id == draggedIdState.value
+                            ReorderableToolbarChip(
+                                tool = tool,
+                                isDragged = isDragged,
+                                dragTranslationPx = {
+                                    if (tool.id == draggedIdState.value) dragOffsetPxState.value else 0f
+                                },
+                                // The dragged item follows the finger through its drag offset;
+                                // also animating its placement would apply the slot change twice.
+                                // Neighbours animate their displacement via animateItem().
+                                modifier = if (isDragged) Modifier else Modifier.animateItem(),
+                                onDragStart = { startOffset -> startToolbarDrag(tool.id, startOffset.x) },
+                                onDrag = { change, dragAmount -> dragToolbarItem(change, dragAmount) },
+                                onDragEnd = { endToolbarDrag() },
+                                onDragCancel = { cancelToolbarDrag() },
+                            )
+                        }
+                    }
+                }
+
+                if (!arrangeTools && showScrollbars && scrollState.maxValue > 0) {
                     HorizontalScrollIndicator(
                         progress = { scrollState.value.toFloat() / scrollState.maxValue.coerceAtLeast(1) },
                         thumbFraction = {
@@ -1606,75 +1872,13 @@ private fun MarkdownFormattingBar(
                         onScrollToFraction = { fraction ->
                             scrollState.scrollTo((fraction * scrollState.maxValue).toInt())
                         },
-                        modifier = Modifier.weight(1f).fillMaxHeight().padding(end = 8.dp),
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .fillMaxWidth()
+                            .height(8.dp)
+                            .padding(horizontal = 10.dp),
                         testTag = "markdown_tools_scrollbar",
                     )
-                } else {
-                    Spacer(Modifier.weight(1f))
-                }
-                Box(
-                    modifier = Modifier
-                        .clickable(
-                            interactionSource = null,
-                            indication = NoIndication,
-                            onClick = {
-                                if (arrangeTools) {
-                                    onToolOrderChange(localOrder)
-                                    arrangeTools = false
-                                } else {
-                                    localOrder = currentToolOrder
-                                    arrangeTools = true
-                                }
-                            },
-                        )
-                        .padding(horizontal = 8.dp, vertical = 4.dp)
-                        .widthIn(min = 72.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = if (arrangeTools) "Done" else "Arrange",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = Color.White,
-                    )
-                }
-            }
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(scrollState)
-                    .padding(horizontal = 10.dp, vertical = 2.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                orderedTools.forEachIndexed { index, tool ->
-                    if (arrangeTools) {
-                        key(tool.id) {
-                            ReorderableToolbarChip(
-                                tool = tool,
-                                onMove = { delta ->
-                                    val target = (index + delta).coerceIn(0, orderedTools.lastIndex)
-                                    if (target != index) {
-                                        val moved = orderedTools.map(MarkdownTool::id).toMutableList()
-                                        val id = moved.removeAt(index)
-                                        moved.add(target, id)
-                                        localOrder = moved
-                                        true
-                                    } else {
-                                        false
-                                    }
-                                },
-                            )
-                        }
-                    } else if (tool.id == imageTool.id) {
-                        ToolbarIconChip(
-                            icon = Icons.Outlined.Image,
-                            contentDescription = "Insert image",
-                            testTag = "toolbar_pick_image",
-                            onClick = tool.onClick,
-                        )
-                    } else {
-                        ToolbarChip(tool.label, bold = tool.bold, enabled = tool.enabled, onClick = tool.onClick)
-                    }
                 }
             }
         }
@@ -1685,30 +1889,37 @@ private fun MarkdownFormattingBar(
 @Composable
 private fun ReorderableToolbarChip(
     tool: MarkdownTool,
-    onMove: (Int) -> Boolean,
+    isDragged: Boolean,
+    dragTranslationPx: () -> Float,
+    modifier: Modifier = Modifier,
+    onDragStart: (Offset) -> Unit,
+    onDrag: (PointerInputChange, Offset) -> Unit,
+    onDragEnd: () -> Unit,
+    onDragCancel: () -> Unit,
 ) {
-    val currentOnMove by rememberUpdatedState(onMove)
+    val currentOnDragStart by rememberUpdatedState(onDragStart)
+    val currentOnDrag by rememberUpdatedState(onDrag)
+    val currentOnDragEnd by rememberUpdatedState(onDragEnd)
+    val currentOnDragCancel by rememberUpdatedState(onDragCancel)
+    val currentDragTranslationPx by rememberUpdatedState(dragTranslationPx)
     Row(
-        modifier = Modifier
+        modifier = modifier
             .height(48.dp)
-            .pointerInput(Unit) {
-                var dragAccumulator = 0f
+            // The chip follows the finger for the whole drag (not just at
+            // fixed-threshold steps); the offset is read in the draw layer so
+            // drag events do not recompose the whole toolbar.
+            .graphicsLayer {
+                translationX = currentDragTranslationPx()
+                alpha = if (isDragged) 0.92f else 1f
+            }
+            .pointerInput(tool.id) {
                 detectDragGesturesAfterLongPress(
-                    onDragStart = { dragAccumulator = 0f },
-                    onDragEnd = { dragAccumulator = 0f },
-                    onDragCancel = { dragAccumulator = 0f },
+                    onDragStart = { startOffset -> currentOnDragStart(startOffset) },
+                    onDragEnd = { currentOnDragEnd() },
+                    onDragCancel = { currentOnDragCancel() },
                 ) { change, dragAmount ->
                     change.consume()
-                    dragAccumulator += dragAmount.x
-                    val threshold = 44.dp.toPx()
-                    if (kotlin.math.abs(dragAccumulator) >= threshold) {
-                        val direction = if (dragAccumulator > 0f) 1 else -1
-                        if (currentOnMove(direction)) {
-                            dragAccumulator -= direction * threshold
-                        } else {
-                            dragAccumulator = 0f
-                        }
-                    }
+                    currentOnDrag(change, dragAmount)
                 }
             },
         verticalAlignment = Alignment.CenterVertically,

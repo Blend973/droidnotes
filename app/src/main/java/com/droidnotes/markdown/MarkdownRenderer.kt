@@ -171,68 +171,100 @@ fun MarkdownPreview(
             }
         }
 
-        var averageBlockHeightPx by remember(listState, document.blocks.size) { mutableStateOf<Float?>(null) }
-        LaunchedEffect(listState, document.blocks.size) {
+        // Stable preview scrollbar geometry (see PreviewScrollMetrics.kt):
+        // remember every height the lazy list has ever measured, keyed by the
+        // same key used for itemsIndexed above, instead of averaging only the
+        // currently visible window. Re-entering an already measured region
+        // therefore changes neither the thumb size nor its position, matching
+        // the editor pane, whose ScrollState metrics are exact.
+        val itemKeys = remember(document.blocks) {
+            document.blocks.map { block -> "${block.lineIndex}_${block::class.simpleName}" }
+        }
+        // Plain map mutated by the collector below; measuredHeightsVersion is
+        // bumped only after a mutation, and scrollMetrics subscribes to the
+        // version rather than to this map.
+        val measuredHeightsPx = remember(listState, document.blocks.size) {
+            mutableMapOf<String, Float>()
+        }
+        val measuredHeightsVersion = remember(listState, document.blocks.size) {
+            mutableStateOf(0)
+        }
+        LaunchedEffect(listState, itemKeys) {
             snapshotFlow {
                 listState.layoutInfo.visibleItemsInfo
-                    .filter { it.index < document.blocks.size }
-                    .map { it.size }
-            }.collect { visibleSizes ->
-                if (visibleSizes.isNotEmpty()) {
-                    val sampleAverage = visibleSizes.average().toFloat()
-                    averageBlockHeightPx = when (val current = averageBlockHeightPx) {
-                        null -> sampleAverage
-                        else -> current + (sampleAverage - current) * 0.2f
+                    .filter { it.index < itemKeys.size }
+                    .map { item -> item.key.toString() to item.size.toFloat() }
+            }.collect { visibleHeights ->
+                var changed = false
+                for ((key, heightPx) in visibleHeights) {
+                    if (heightPx > 0f && measuredHeightsPx[key] != heightPx) {
+                        measuredHeightsPx[key] = heightPx
+                        changed = true
                     }
                 }
+                if (changed) measuredHeightsVersion.value++
             }
         }
         val density = LocalDensity.current
         val itemSpacingPx = with(density) { 12.dp.toPx() }
         val verticalContentPaddingPx = with(density) { 28.dp.toPx() }
         val trailingSpacerHeightPx = with(density) { 48.dp.toPx() }
+        // Rough one-line height, used only for items before the first
+        // measurement exists (when the scrollbar is not yet being shown).
+        val fallbackBlockHeightPx = with(density) {
+            (preferences.previewFontSizeSp * preferences.lineSpacingMultiplier).dp.toPx()
+        }
         val scrollMetrics = remember(
             listState,
-            document.blocks.size,
-            averageBlockHeightPx,
+            itemKeys,
             itemSpacingPx,
             verticalContentPaddingPx,
             trailingSpacerHeightPx,
+            fallbackBlockHeightPx,
         ) {
             derivedStateOf {
-                val blockCount = document.blocks.size.coerceAtLeast(1)
-                val averageHeight = (averageBlockHeightPx ?: 1f).coerceAtLeast(1f)
-                val contentHeight = (averageHeight * blockCount) +
-                    trailingSpacerHeightPx +
-                    verticalContentPaddingPx +
-                    (blockCount * itemSpacingPx)
-                val viewportHeight = listState.layoutInfo.viewportSize.height.toFloat()
-                val maxScroll = (contentHeight - viewportHeight).coerceAtLeast(1f)
-                val currentScroll = (listState.firstVisibleItemIndex * (averageHeight + itemSpacingPx)) +
-                    listState.firstVisibleItemScrollOffset
-                val progress = when {
-                    !listState.canScrollBackward -> 0f
-                    !listState.canScrollForward -> 1f
-                    else -> (currentScroll / maxScroll).coerceIn(0f, 1f)
-                }
-                val thumbFraction = (viewportHeight / contentHeight).coerceIn(0.05f, 1f)
-                progress to thumbFraction
+                // Subscribe to measured-height updates.
+                measuredHeightsVersion.value
+                computePreviewScrollMetrics(
+                    blockItemHeightsPx = itemKeys.map { key -> measuredHeightsPx[key] },
+                    trailingSpacerHeightPx = trailingSpacerHeightPx,
+                    viewportHeightPx = listState.layoutInfo.viewportSize.height.toFloat(),
+                    firstVisibleItemIndex = listState.firstVisibleItemIndex,
+                    firstVisibleItemScrollOffsetPx = listState.firstVisibleItemScrollOffset,
+                    canScrollBackward = listState.canScrollBackward,
+                    canScrollForward = listState.canScrollForward,
+                    itemSpacingPx = itemSpacingPx,
+                    contentVerticalPaddingPx = verticalContentPaddingPx,
+                    fallbackBlockHeightPx = fallbackBlockHeightPx,
+                )
             }
         }
-        val isScrolling = { listState.isScrollInProgress }
-        if (showScrollbar && document.blocks.size > 1) {
+        // Like the editor pane's `scrollState.maxValue > 0` gate: only show
+        // (and only enable dragging) when the content actually scrolls.
+        // Reading this derived boolean in composition recomposes only when
+        // scrollability flips, not on every scroll frame.
+        val canScroll by remember(listState) {
+            derivedStateOf { listState.canScrollBackward || listState.canScrollForward }
+        }
+        if (showScrollbar && canScroll) {
             VerticalScrollIndicator(
-                progress = { scrollMetrics.value.first },
-                thumbFraction = { scrollMetrics.value.second },
-                isScrolling = isScrolling,
+                progress = { scrollMetrics.value.progress },
+                thumbFraction = { scrollMetrics.value.thumbFraction },
+                isScrolling = { listState.isScrollInProgress },
                 onScrollToFraction = { fraction ->
-                    val lastIndex = (listState.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)
-                    val target = when {
-                        fraction <= 0f -> 0
-                        fraction >= 1f -> lastIndex
-                        else -> (fraction * lastIndex).toInt().coerceIn(0, lastIndex)
-                    }
-                    listState.scrollToItem(target)
+                    // Exact inverse of the progress computation above:
+                    // convert the fraction to a scroll distance in the same
+                    // estimated-height space, then to an item + within-item
+                    // offset, instead of mapping linearly over item indices.
+                    val target = previewScrollTargetForFraction(
+                        fraction = fraction,
+                        blockItemHeightsPx = itemKeys.map { key -> measuredHeightsPx[key] },
+                        trailingSpacerHeightPx = trailingSpacerHeightPx,
+                        maxScrollPx = scrollMetrics.value.maxScrollPx,
+                        itemSpacingPx = itemSpacingPx,
+                        fallbackBlockHeightPx = fallbackBlockHeightPx,
+                    )
+                    listState.scrollToItem(target.index, target.scrollOffsetPx)
                 },
                 modifier = Modifier
                     .align(Alignment.CenterEnd)

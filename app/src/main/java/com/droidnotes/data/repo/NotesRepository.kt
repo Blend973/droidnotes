@@ -36,27 +36,6 @@ class NotesRepository(
 
     fun observeNoteTitles(): Flow<List<NoteTitleProjection>> = noteDao.observeNoteTitles()
 
-    fun searchNotes(rawQuery: String): Flow<List<NoteEntity>> {
-        val trimmed = rawQuery.trim()
-        if (trimmed.isEmpty()) return noteDao.observeAllNotes()
-
-        val ftsTokens = FTS_TOKEN_REGEX
-            .findAll(trimmed)
-            .map { "\"${it.value}\"*" }
-            .toList()
-
-        val hasSpecialSyntax = trimmed.any { !it.isLetterOrDigit() && !it.isWhitespace() && it != '_' }
-        return if (ftsTokens.isNotEmpty() && !hasSpecialSyntax) {
-            noteDao.searchNotesFts(ftsTokens.joinToString(" "))
-        } else {
-            val escaped = trimmed
-                .replace("\\", "\\\\")
-                .replace("%", "\\%")
-                .replace("_", "\\_")
-            noteDao.searchNotesLike(escaped)
-        }
-    }
-
     suspend fun getNoteById(id: String): NoteEntity? = withContext(Dispatchers.IO) {
         noteDao.getNoteById(id)
     }
@@ -303,7 +282,6 @@ class NotesRepository(
 
         private val TAG_REGEX = Regex("""(?:^|\s)#([a-zA-Z][a-zA-Z0-9_-]{0,31})""")
         private val CODE_FENCE_REGEX = Regex("""```[\s\S]*?```""")
-        private val FTS_TOKEN_REGEX = Regex("[\\p{L}\\p{N}_]+")
 
         fun extractWikiLinks(content: String): List<String> {
             return WIKILINK_REGEX.findAll(content)

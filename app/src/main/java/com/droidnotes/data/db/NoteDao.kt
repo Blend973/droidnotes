@@ -28,16 +28,6 @@ interface NoteDao {
     )
     fun searchNotesFts(ftsQuery: String): Flow<List<NoteEntity>>
 
-    @Query(
-        """
-        SELECT * FROM notes
-        WHERE title LIKE '%' || :query || '%' ESCAPE '\'
-           OR content LIKE '%' || :query || '%' ESCAPE '\'
-        ORDER BY isBookmarked DESC, updatedAt DESC
-        """
-    )
-    fun searchNotesLike(query: String): Flow<List<NoteEntity>>
-
     @Query("SELECT * FROM notes WHERE id = :id LIMIT 1")
     suspend fun getNoteById(id: String): NoteEntity?
 

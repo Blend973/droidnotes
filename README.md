@@ -430,8 +430,8 @@ DroidNotes/
   - `notes`: `id`, `title`, `content`, `isBookmarked`, `templateId`, `tagsCsv`, `lineCount`,
     `wordCount`, `charCount`, `createdAt`, `updatedAt`; indexes on title / `updatedAt` /
     `isBookmarked`.
-  - `notes_fts`: FTS4 shadow (`title`, `content`); full-text prefix search with `LIKE` fallback;
-    `searchNotes*` queries ordered bookmarked-first, most-recently-updated.
+  - `notes_fts`: FTS4 shadow (`title`, `content`); full-text prefix search
+    (`searchNotesFts`), ordered bookmarked-first, most-recently-updated.
   - `note_links`: `(sourceNoteId, targetTitle)` wikilink edges; cascade delete; rebuilt on save.
   - `note_images`: `(noteId, imageName)` references; cascade delete; tracks which notes use
     which images; backfilled in migration 2→3.

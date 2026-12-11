@@ -92,7 +92,7 @@ fun VerticalScrollIndicator(
                         }
                     }
                 }
-            } else Modifier,
+            } else Modifier),
     ) {
         Canvas(Modifier.fillMaxSize()) {
             val trackWidth = 2.dp.toPx()

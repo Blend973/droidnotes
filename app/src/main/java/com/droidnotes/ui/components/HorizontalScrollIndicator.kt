@@ -87,7 +87,7 @@ fun HorizontalScrollIndicator(
                         }
                     }
                 }
-            } else Modifier,
+            } else Modifier),
     ) {
         Canvas(Modifier.fillMaxSize()) {
             if (isVisible) {

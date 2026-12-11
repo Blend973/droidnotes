@@ -42,8 +42,9 @@ fun VerticalScrollIndicator(
     val currentScrollTo = rememberUpdatedState(onScrollToFraction)
     val currentIsScrolling = rememberUpdatedState(isScrolling)
     var isVisible by remember { mutableStateOf(false) }
+    var isDragging by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) {
-        snapshotFlow { currentIsScrolling.value() }.collectLatest { scrolling ->
+        snapshotFlow { currentIsScrolling.value() || isDragging }.collectLatest { scrolling ->
             if (scrolling) {
                 isVisible = true
             } else if (isVisible) {
@@ -74,7 +75,12 @@ fun VerticalScrollIndicator(
                         try {
                             var pointerY = 0f
                             detectDragGestures(
-                                onDragStart = { pointerY = it.y },
+                                onDragStart = {
+                                    pointerY = it.y
+                                    isDragging = true
+                                },
+                                onDragEnd = { isDragging = false },
+                                onDragCancel = { isDragging = false },
                             ) { change, dragAmount ->
                                 change.consume()
                                 pointerY = (pointerY + dragAmount.y).coerceIn(0f, size.height.toFloat())
@@ -87,6 +93,7 @@ fun VerticalScrollIndicator(
                                 requests.trySend(target)
                             }
                         } finally {
+                            isDragging = false
                             requests.close()
                             scrollJob.cancel()
                         }

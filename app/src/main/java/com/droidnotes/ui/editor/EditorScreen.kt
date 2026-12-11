@@ -75,6 +75,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -1626,7 +1627,8 @@ private fun MarkdownFormattingBar(
                                 }
                             },
                         )
-                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                        .widthIn(min = 72.dp),
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
@@ -1646,18 +1648,23 @@ private fun MarkdownFormattingBar(
             ) {
                 orderedTools.forEachIndexed { index, tool ->
                     if (arrangeTools) {
-                        ReorderableToolbarChip(
-                            tool = tool,
-                            onMove = { delta ->
-                                val target = (index + delta).coerceIn(0, orderedTools.lastIndex)
-                                if (target != index) {
-                                    val moved = orderedTools.map(MarkdownTool::id).toMutableList()
-                                    val id = moved.removeAt(index)
-                                    moved.add(target, id)
-                                    localOrder = moved
-                                }
-                            },
-                        )
+                        key(tool.id) {
+                            ReorderableToolbarChip(
+                                tool = tool,
+                                onMove = { delta ->
+                                    val target = (index + delta).coerceIn(0, orderedTools.lastIndex)
+                                    if (target != index) {
+                                        val moved = orderedTools.map(MarkdownTool::id).toMutableList()
+                                        val id = moved.removeAt(index)
+                                        moved.add(target, id)
+                                        localOrder = moved
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                },
+                            )
+                        }
                     } else if (tool.id == imageTool.id) {
                         ToolbarIconChip(
                             icon = Icons.Outlined.Image,
@@ -1678,7 +1685,7 @@ private fun MarkdownFormattingBar(
 @Composable
 private fun ReorderableToolbarChip(
     tool: MarkdownTool,
-    onMove: (Int) -> Unit,
+    onMove: (Int) -> Boolean,
 ) {
     val currentOnMove by rememberUpdatedState(onMove)
     Row(
@@ -1693,19 +1700,22 @@ private fun ReorderableToolbarChip(
                 ) { change, dragAmount ->
                     change.consume()
                     dragAccumulator += dragAmount.x
-                    val threshold = 56.dp.toPx()
+                    val threshold = 44.dp.toPx()
                     if (kotlin.math.abs(dragAccumulator) >= threshold) {
                         val direction = if (dragAccumulator > 0f) 1 else -1
-                        currentOnMove(direction)
-                        dragAccumulator -= direction * threshold
+                        if (currentOnMove(direction)) {
+                            dragAccumulator -= direction * threshold
+                        } else {
+                            dragAccumulator = 0f
+                        }
                     }
                 }
             },
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        Text("⠿", style = MaterialTheme.typography.labelMedium, color = Color(0xFF8A8A8A))
-        ToolbarChip(tool.label, bold = tool.bold, enabled = false, onClick = {})
+        Text("⠿", style = MaterialTheme.typography.labelMedium, color = Color.White)
+        ToolbarChip(tool.label, bold = tool.bold, enabled = true, onClick = {})
     }
 }
 

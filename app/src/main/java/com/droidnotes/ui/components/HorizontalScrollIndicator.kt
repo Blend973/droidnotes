@@ -42,9 +42,10 @@ fun HorizontalScrollIndicator(
     val currentIsScrolling = rememberUpdatedState(isScrolling)
     val currentScrollTo = rememberUpdatedState(onScrollToFraction)
     var isVisible by remember { mutableStateOf(false) }
+    var isDragging by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
-        snapshotFlow { currentIsScrolling.value() }.collectLatest { scrolling ->
+        snapshotFlow { currentIsScrolling.value() || isDragging }.collectLatest { scrolling ->
             if (scrolling) {
                 isVisible = true
             } else if (isVisible) {
@@ -72,7 +73,14 @@ fun HorizontalScrollIndicator(
                         }
                         try {
                             var pointerX = 0f
-                            detectDragGestures(onDragStart = { pointerX = it.x }) { change, dragAmount ->
+                            detectDragGestures(
+                                onDragStart = {
+                                    pointerX = it.x
+                                    isDragging = true
+                                },
+                                onDragEnd = { isDragging = false },
+                                onDragCancel = { isDragging = false },
+                            ) { change, dragAmount ->
                                 change.consume()
                                 pointerX = (pointerX + dragAmount.x).coerceIn(0f, size.width.toFloat())
                                 val thumbWidth = (size.width * currentThumbFraction.value().coerceIn(0.05f, 1f))
@@ -82,6 +90,7 @@ fun HorizontalScrollIndicator(
                                 requests.trySend(((pointerX - thumbWidth / 2f) / travel).coerceIn(0f, 1f))
                             }
                         } finally {
+                            isDragging = false
                             requests.close()
                             scrollJob.cancel()
                         }

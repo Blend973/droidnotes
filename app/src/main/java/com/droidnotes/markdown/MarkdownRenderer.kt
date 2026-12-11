@@ -90,7 +90,6 @@ import com.droidnotes.data.repo.NotesRepository
 import com.droidnotes.ui.components.VerticalScrollIndicator
 import com.droidnotes.ui.theme.JetBrainsMonoFamily
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -174,28 +173,46 @@ fun MarkdownPreview(
 
         var averageBlockHeightPx by remember(listState, document.blocks.size) { mutableStateOf<Float?>(null) }
         LaunchedEffect(listState, document.blocks.size) {
-            val initialItems = snapshotFlow {
+            snapshotFlow {
                 listState.layoutInfo.visibleItemsInfo
                     .filter { it.index < document.blocks.size }
                     .map { it.size }
-            }.first { it.isNotEmpty() }
-            averageBlockHeightPx = initialItems.average().toFloat()
+            }.collect { visibleSizes ->
+                if (visibleSizes.isNotEmpty()) {
+                    val sampleAverage = visibleSizes.average().toFloat()
+                    averageBlockHeightPx = when (val current = averageBlockHeightPx) {
+                        null -> sampleAverage
+                        else -> current + (sampleAverage - current) * 0.2f
+                    }
+                }
+            }
         }
-        val scrollMetrics = remember(listState, document.blocks.size, averageBlockHeightPx) {
+        val density = LocalDensity.current
+        val itemSpacingPx = with(density) { 12.dp.toPx() }
+        val verticalContentPaddingPx = with(density) { 28.dp.toPx() }
+        val trailingSpacerHeightPx = with(density) { 48.dp.toPx() }
+        val scrollMetrics = remember(
+            listState,
+            document.blocks.size,
+            averageBlockHeightPx,
+            itemSpacingPx,
+            verticalContentPaddingPx,
+            trailingSpacerHeightPx,
+        ) {
             derivedStateOf {
-                val itemCount = listState.layoutInfo.totalItemsCount.coerceAtLeast(1)
+                val blockCount = document.blocks.size.coerceAtLeast(1)
                 val averageHeight = (averageBlockHeightPx ?: 1f).coerceAtLeast(1f)
-                val contentHeight = itemCount * averageHeight
+                val contentHeight = (averageHeight * blockCount) +
+                    trailingSpacerHeightPx +
+                    verticalContentPaddingPx +
+                    (blockCount * itemSpacingPx)
                 val viewportHeight = listState.layoutInfo.viewportSize.height.toFloat()
                 val maxScroll = (contentHeight - viewportHeight).coerceAtLeast(1f)
-                val currentScroll = (listState.firstVisibleItemIndex * averageHeight) +
+                val currentScroll = (listState.firstVisibleItemIndex * (averageHeight + itemSpacingPx)) +
                     listState.firstVisibleItemScrollOffset
-                val lastVisibleItem = listState.layoutInfo.visibleItemsInfo.lastOrNull()
-                val reachedEnd = lastVisibleItem?.index == itemCount - 1 &&
-                    lastVisibleItem.offset + lastVisibleItem.size <= listState.layoutInfo.viewportEndOffset
                 val progress = when {
-                    listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset == 0 -> 0f
-                    reachedEnd -> 1f
+                    !listState.canScrollBackward -> 0f
+                    !listState.canScrollForward -> 1f
                     else -> (currentScroll / maxScroll).coerceIn(0f, 1f)
                 }
                 val thumbFraction = (viewportHeight / contentHeight).coerceIn(0.05f, 1f)

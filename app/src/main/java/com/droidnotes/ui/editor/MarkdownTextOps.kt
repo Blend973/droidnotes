@@ -47,7 +47,15 @@ object MarkdownTextOps {
     private fun insertListItem(field: TextFieldValue, prefix: String): TextFieldValue {
         val text = field.text
         val pos = field.selection.max.coerceIn(0, text.length)
+        val lineStart = (text.lastIndexOf('\n', (pos - 1).coerceAtLeast(0)) + 1).coerceAtMost(pos)
         val lineEnd = text.indexOf('\n', pos).let { if (it < 0) text.length else it }
+        val currentLine = text.substring(lineStart, lineEnd)
+
+        if (currentLine.isBlank()) {
+            val newText = text.replaceRange(lineStart, lineEnd, prefix)
+            return TextFieldValue(newText, TextRange(lineStart + prefix.length))
+        }
+
         val snippet = "\n$prefix"
         val newText = text.substring(0, lineEnd) + snippet + text.substring(lineEnd)
         return TextFieldValue(newText, TextRange(lineEnd + snippet.length))

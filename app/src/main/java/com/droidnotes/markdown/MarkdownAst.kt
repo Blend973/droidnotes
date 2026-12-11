@@ -140,6 +140,7 @@ sealed interface MarkdownBlock {
     data class BulletList(
         val items: List<List<MarkdownInline>>,
         override val lineIndex: Int,
+        val endLineIndex: Int = lineIndex,
     ) : MarkdownBlock
 
     @Serializable
@@ -147,12 +148,14 @@ sealed interface MarkdownBlock {
         val items: List<List<MarkdownInline>>,
         val startNumber: Int,
         override val lineIndex: Int,
+        val endLineIndex: Int = lineIndex,
     ) : MarkdownBlock
 
     @Serializable
     data class TaskList(
         val items: List<TaskListItem>,
         override val lineIndex: Int,
+        val endLineIndex: Int = lineIndex,
     ) : MarkdownBlock
 
     @Serializable

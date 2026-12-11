@@ -128,14 +128,16 @@ class LibraryViewModel(
     ) { allNotes, prefs, params ->
         Triple(allNotes, prefs, params)
     }.flatMapLatest { (allNotes, prefs, params) ->
-        // Keep the query and its matching database result in one flow branch.
-        // A new query cancels the previous search and cannot be combined with
-        // results belonging to that previous query.
+        // File search filters note titles only; keyword search is handled
+        // in-memory over title + content in sourceNotes below.
+        val trimmedQuery = params.query.trim()
         val matchedNotes: Flow<List<NoteEntity>?> =
-            if (params.query.isBlank() || params.keywordSearchMode) {
+            if (trimmedQuery.isEmpty() || params.keywordSearchMode) {
                 flowOf(null)
             } else {
-                repository.searchNotes(params.query)
+                flowOf(allNotes.filter { note ->
+                    note.title.contains(trimmedQuery, ignoreCase = true)
+                })
             }
 
         combine(matchedNotes, flowOf(Unit)) { matched, _ ->

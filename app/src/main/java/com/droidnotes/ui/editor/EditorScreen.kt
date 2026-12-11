@@ -39,6 +39,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.draw.alpha
 import androidx.compose.material.icons.Icons
@@ -54,12 +55,15 @@ import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.Save
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Undo
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LocalMinimumInteractiveComponentSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.VerticalDivider
@@ -73,6 +77,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
@@ -96,6 +101,8 @@ import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
@@ -119,6 +126,7 @@ import com.droidnotes.ui.components.OledConfirmDialog
 import com.droidnotes.ui.components.OledPopupMenu
 import com.droidnotes.ui.components.OledPopupMenuItem
 import com.droidnotes.ui.components.trackFocusBounds
+import com.droidnotes.ui.components.VerticalScrollIndicator
 import com.droidnotes.ui.theme.JetBrainsMonoFamily
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -192,6 +200,10 @@ fun EditorScreen(
     var confirmDiscardDialog by remember { mutableStateOf(false) }
     var confirmDeleteDialog by remember { mutableStateOf(false) }
     var confirmExitUnsavedDialog by remember { mutableStateOf(false) }
+    var showGoToLineDialog by remember { mutableStateOf(false) }
+    var goToLineInput by remember { mutableStateOf("") }
+    val goToLineMaxDigits = (state.contentField.text.length + 1).toString().length
+    val editorFocusRequester = remember { FocusRequester() }
     val findFocusRequester = remember { FocusRequester() }
     val replaceFocusRequester = remember { FocusRequester() }
 
@@ -246,6 +258,39 @@ fun EditorScreen(
             confirmExitUnsavedDialog = true
         } else {
             onNavigateBack()
+        }
+    }
+
+    fun jumpToLine(requestedLine: Int) {
+        val text = state.contentField.text
+        val targetLine = requestedLine.coerceAtLeast(1)
+        var lineStart = 0
+        var actualLine = 1
+        while (actualLine < targetLine) {
+            val newline = text.indexOf('\n', lineStart)
+            if (newline < 0) break
+            lineStart = newline + 1
+            actualLine++
+        }
+        val actualTargetLine = actualLine
+
+        viewModel.onContentChange(state.contentField.copy(selection = TextRange(lineStart)))
+        showGoToLineDialog = false
+        scope.launch {
+            withFrameNanos { }
+            editorFocusRequester.requestFocus()
+            editorTextLayout
+                ?.takeIf { it.layoutInput.text.text == text && lineStart <= it.layoutInput.text.length }
+                ?.let { layout ->
+                    val lineTop = layout.getLineTop(layout.getLineForOffset(lineStart)).toInt()
+                    editorScrollState.scrollTo((lineTop - 80).coerceIn(0, editorScrollState.maxValue))
+                }
+
+            val blocks = state.parsedDocument.blocks
+            if (blocks.isNotEmpty()) {
+                val blockIndex = blocks.indexOfLast { it.lineIndex <= actualTargetLine - 1 }.coerceAtLeast(0)
+                previewListState.scrollToItem(blockIndex)
+            }
         }
     }
 
@@ -803,6 +848,7 @@ fun EditorScreen(
                             state = state,
                             searchHighlight = inlineSearchHighlight,
                             scrollState = editorScrollState,
+                            focusRequester = editorFocusRequester,
                             textLayout = editorTextLayout,
                             onTextLayout = { editorTextLayout = it },
                             onContentChange = viewModel::onContentChange,
@@ -834,6 +880,7 @@ fun EditorScreen(
                                 state = state,
                                 searchHighlight = inlineSearchHighlight,
                                 scrollState = editorScrollState,
+                                focusRequester = editorFocusRequester,
                                 textLayout = editorTextLayout,
                                 onTextLayout = { editorTextLayout = it },
                                 onContentChange = viewModel::onContentChange,
@@ -894,6 +941,10 @@ fun EditorScreen(
                             photoPicker.launch(
                                 PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
                             )
+                        },
+                        onJumpToLine = {
+                            goToLineInput = ""
+                            showGoToLineDialog = true
                         },
                     )
                 }
@@ -973,6 +1024,18 @@ fun EditorScreen(
         )
     }
 
+    if (showGoToLineDialog) {
+        GoToLineDialog(
+            value = goToLineInput,
+            maxDigits = goToLineMaxDigits,
+            onValueChange = { goToLineInput = it },
+            onDismiss = { showGoToLineDialog = false },
+            onConfirm = {
+                goToLineInput.toIntOrNull()?.let(::jumpToLine)
+            },
+        )
+    }
+
     if (confirmDiscardDialog) {
         OledConfirmDialog(
             title = "Discard Edits?",
@@ -1028,6 +1091,95 @@ fun EditorScreen(
 }
 
 @Composable
+private fun GoToLineDialog(
+    value: String,
+    maxDigits: Int,
+    onValueChange: (String) -> Unit,
+    onDismiss: () -> Unit,
+    onConfirm: () -> Unit,
+) {
+    val isValid = value.toIntOrNull()?.let { it > 0 } == true
+    val inputFocusRequester = remember { FocusRequester() }
+    LaunchedEffect(Unit) { inputFocusRequester.requestFocus() }
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(
+            color = Color(0xFF0A0A0A),
+            contentColor = Color.White,
+            border = BorderStroke(1.dp, Color.White),
+            shape = RoundedCornerShape(8.dp),
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(18.dp),
+            ) {
+                Text("Go to line", style = MaterialTheme.typography.titleMedium)
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(
+                    text = "Enter a line number. Numbers past the end jump to the last line.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(modifier = Modifier.height(12.dp))
+                BasicTextField(
+                    value = value,
+                    onValueChange = { candidate ->
+                        if (candidate.length <= maxDigits && candidate.all(Char::isDigit)) {
+                            onValueChange(candidate)
+                        }
+                    },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    cursorBrush = SolidColor(Color.White),
+                    textStyle = TextStyle(
+                        color = Color.White,
+                        fontFamily = JetBrainsMonoFamily,
+                        fontSize = 16.sp,
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .focusRequester(inputFocusRequester)
+                        .background(Color.Black, RoundedCornerShape(4.dp))
+                        .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(4.dp))
+                        .padding(horizontal = 12.dp, vertical = 10.dp)
+                        .testTag("go_to_line_input"),
+                )
+                Spacer(modifier = Modifier.height(16.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    OutlinedButton(
+                        onClick = onDismiss,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                        shape = RoundedCornerShape(6.dp),
+                        modifier = Modifier.testTag("go_to_line_cancel"),
+                    ) {
+                        Text("Cancel", color = Color(0xFFD4D4D4))
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Button(
+                        onClick = onConfirm,
+                        enabled = isValid,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = Color.White,
+                            contentColor = Color.Black,
+                            disabledContainerColor = Color(0xFF404040),
+                            disabledContentColor = Color(0xFF888888),
+                        ),
+                        shape = RoundedCornerShape(6.dp),
+                        modifier = Modifier.testTag("go_to_line_confirm"),
+                    ) {
+                        Text("Go")
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun ModeChip(
     label: String,
     selected: Boolean,
@@ -1057,6 +1209,7 @@ private fun RawMarkdownEditorPane(
     state: EditorUiState,
     searchHighlight: EditorInlineSearchHighlight,
     scrollState: ScrollState,
+    focusRequester: FocusRequester,
     textLayout: TextLayoutResult?,
     onTextLayout: (TextLayoutResult) -> Unit,
     onContentChange: (TextFieldValue) -> Unit,
@@ -1135,8 +1288,8 @@ private fun RawMarkdownEditorPane(
                             highlight.content == layout.layoutInput.text.text
                         ) {
                             val textLength = layout.layoutInput.text.length
-                            val inactiveColor = Color(0x40FFD54F)
-                            val activeColor = Color(0x66FFB300)
+                            val inactiveColor = Color.White.copy(alpha = 0x40 / 255f)
+                            val activeColor = Color.White.copy(alpha = 0x66 / 255f)
 
                             highlight.matches.forEach { matchStart ->
                                 if (matchStart < 0 || matchStart >= textLength) {
@@ -1190,10 +1343,30 @@ private fun RawMarkdownEditorPane(
                     ),
                     modifier = Modifier
                         .fillMaxWidth()
+                        .focusRequester(focusRequester)
                         .trackFocusBounds()
                         .testTag("editor_markdown_input"),
                 )
             }
+        }
+
+        if (scrollState.maxValue > 0) {
+            VerticalScrollIndicator(
+                progress = { scrollState.value.toFloat() / scrollState.maxValue },
+                thumbFraction = {
+                    scrollState.viewportSize.toFloat() /
+                        (scrollState.viewportSize + scrollState.maxValue).coerceAtLeast(1)
+                },
+                onScrollToFraction = { fraction ->
+                    scrollState.scrollTo((scrollState.maxValue * fraction).toInt())
+                },
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .fillMaxHeight()
+                    .width(18.dp)
+                    .padding(end = 4.dp),
+                testTag = "editor_scrollbar",
+            )
         }
     }
 }
@@ -1336,6 +1509,7 @@ private fun MarkdownFormattingBar(
     onWrapSelection: (String, String, String) -> Unit,
     onOpenWikiPicker: () -> Unit,
     onPickImage: () -> Unit,
+    onJumpToLine: () -> Unit,
 ) {
     CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
         Row(
@@ -1388,6 +1562,7 @@ private fun MarkdownFormattingBar(
             ToolbarChip("Diagram") {
                 onInsertSnippet("\n```diagram\n${CURSOR_MARKER}\n```\n", CURSOR_MARKER)
             }
+            ToolbarChip("Go to line", onClick = onJumpToLine)
             ToolbarIconChip(
                 icon = Icons.Outlined.Image,
                 contentDescription = "Insert image",

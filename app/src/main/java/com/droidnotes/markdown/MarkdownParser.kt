@@ -524,26 +524,46 @@ object MarkdownParser {
             // Task list
             if (TASK_ITEM_REGEX.matches(rawLine)) {
                 val items = mutableListOf<TaskListItem>()
+                var lastTaskLine = i
                 while (i < lines.size) {
+                    if (lines[i].isBlank()) {
+                        val next = nextNonBlankIndex(lines, i)
+                        if (next == null || !TASK_ITEM_REGEX.matches(lines[next])) break
+                        i = next
+                        continue
+                    }
                     val m = TASK_ITEM_REGEX.matchEntire(lines[i]) ?: break
                     val checked = m.groupValues[1].equals("x", ignoreCase = true)
                     val text = m.groupValues.getOrElse(2) { "" }.trim()
                     items.add(TaskListItem(checked, parseInlines(text), baseLineOffset + i))
+                    lastTaskLine = i
                     i++
                 }
-                blocks.add(MarkdownBlock.TaskList(items, absLine))
+                blocks.add(MarkdownBlock.TaskList(items, absLine, baseLineOffset + lastTaskLine))
                 continue
             }
 
             // Bullet list
             if (BULLET_ITEM_REGEX.matches(rawLine)) {
                 val items = mutableListOf<List<MarkdownInline>>()
-                while (i < lines.size && !TASK_ITEM_REGEX.matches(lines[i])) {
+                var lastBulletLine = i
+                while (i < lines.size) {
+                    if (lines[i].isBlank()) {
+                        val next = nextNonBlankIndex(lines, i)
+                        if (next == null ||
+                            !BULLET_ITEM_REGEX.matches(lines[next]) ||
+                            TASK_ITEM_REGEX.matches(lines[next])
+                        ) break
+                        i = next
+                        continue
+                    }
+                    if (TASK_ITEM_REGEX.matches(lines[i])) break
                     val m = BULLET_ITEM_REGEX.matchEntire(lines[i]) ?: break
                     items.add(parseInlines(m.groupValues[1].trim()))
+                    lastBulletLine = i
                     i++
                 }
-                blocks.add(MarkdownBlock.BulletList(items, absLine))
+                blocks.add(MarkdownBlock.BulletList(items, absLine, baseLineOffset + lastBulletLine))
                 continue
             }
 
@@ -552,12 +572,27 @@ object MarkdownParser {
             if (orderedFirst != null) {
                 val startNum = orderedFirst.groupValues[1].toIntOrNull() ?: 1
                 val items = mutableListOf<List<MarkdownInline>>()
+                var lastOrderedLine = i
                 while (i < lines.size) {
+                    if (lines[i].isBlank()) {
+                        val next = nextNonBlankIndex(lines, i)
+                        if (next == null || !ORDERED_ITEM_REGEX.matches(lines[next])) break
+                        i = next
+                        continue
+                    }
                     val m = ORDERED_ITEM_REGEX.matchEntire(lines[i]) ?: break
                     items.add(parseInlines(m.groupValues[2].trim()))
+                    lastOrderedLine = i
                     i++
                 }
-                blocks.add(MarkdownBlock.OrderedList(items, startNum, absLine))
+                blocks.add(
+                    MarkdownBlock.OrderedList(
+                        items = items,
+                        startNumber = startNum,
+                        lineIndex = absLine,
+                        endLineIndex = baseLineOffset + lastOrderedLine,
+                    )
+                )
                 continue
             }
 
@@ -827,6 +862,20 @@ object MarkdownParser {
         if (line.isBlank()) return false
         if (line.any { it in "├└│┌┐┬┴┼─╭╮╰╯═║" }) return true
         return ASCII_TREE_REGEX.matches(line)
+    }
+
+    /**
+     * Index of the next non-blank line at or after [from], or null if the rest of the
+     * buffer is blank. Used so a list run can tolerate blank lines between its items
+     * instead of shattering into one block per item (which adds the LazyColumn gap).
+     */
+    private fun nextNonBlankIndex(lines: List<String>, from: Int): Int? {
+        var j = from + 1
+        while (j < lines.size) {
+            if (lines[j].isNotBlank()) return j
+            j++
+        }
+        return null
     }
 
     private val ASCII_TREE_REGEX = Regex("""^[ \t]*(?:[|\\+`][ \t]*)?-{2,}(?:[ \t]|$)""")

@@ -41,6 +41,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -84,6 +85,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.droidnotes.data.prefs.EditorPreferences
 import com.droidnotes.data.repo.NotesRepository
+import com.droidnotes.ui.components.VerticalScrollIndicator
 import com.droidnotes.ui.theme.JetBrainsMonoFamily
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -131,37 +133,73 @@ fun MarkdownPreview(
         return
     }
 
-    LazyColumn(
-        state = listState,
-        modifier = modifier.fillMaxSize(),
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        itemsIndexed(
-            items = document.blocks,
-            // The source line and block kind remain stable when blocks are inserted
-            // earlier in the document, preserving lazy item composition and state.
-            key = { _, block -> "${block.lineIndex}_${block::class.simpleName}" },
-        ) { _, block ->
-            MarkdownBlockView(
-                block = block,
-                preferences = preferences,
-                searchQuery = searchQuery,
-                resolveImageFile = resolveImageFile,
-                onToggleTask = onToggleTask,
-                onWikiLinkClick = onWikiLinkClick,
-                onTagClick = onTagClick,
-                onCitationClick = { id ->
-                    val targetIdx = citationBlockIndexMap[id]
-                    if (targetIdx != null) {
-                        scope.launch { listState.scrollToItem(targetIdx) }
-                    }
-                },
-                onEditBlock = onEditBlock,
-            )
+    Box(modifier = modifier.fillMaxSize()) {
+        LazyColumn(
+            state = listState,
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            itemsIndexed(
+                items = document.blocks,
+                // The source line and block kind remain stable when blocks are inserted
+                // earlier in the document, preserving lazy item composition and state.
+                key = { _, block -> "${block.lineIndex}_${block::class.simpleName}" },
+            ) { _, block ->
+                MarkdownBlockView(
+                    block = block,
+                    preferences = preferences,
+                    searchQuery = searchQuery,
+                    resolveImageFile = resolveImageFile,
+                    onToggleTask = onToggleTask,
+                    onWikiLinkClick = onWikiLinkClick,
+                    onTagClick = onTagClick,
+                    onCitationClick = { id ->
+                        val targetIdx = citationBlockIndexMap[id]
+                        if (targetIdx != null) {
+                            scope.launch { listState.scrollToItem(targetIdx) }
+                        }
+                    },
+                    onEditBlock = onEditBlock,
+                )
+            }
+            item {
+                Spacer(modifier = Modifier.height(48.dp))
+            }
         }
-        item {
-            Spacer(modifier = Modifier.height(48.dp))
+
+        val scrollMetrics = remember(listState) {
+            derivedStateOf {
+                val layoutInfo = listState.layoutInfo
+                val totalItems = layoutInfo.totalItemsCount
+                val visibleItems = layoutInfo.visibleItemsInfo.size.coerceAtLeast(1)
+                val maxScroll = (totalItems - visibleItems).coerceAtLeast(1)
+                val progress = if (totalItems <= visibleItems) {
+                    0f
+                } else {
+                    (listState.firstVisibleItemIndex.toFloat() / maxScroll).coerceIn(0f, 1f)
+                }
+                progress to (visibleItems.toFloat() / totalItems.coerceAtLeast(1)).coerceIn(0.05f, 1f)
+            }
+        }
+        if (document.blocks.size > 1) {
+            VerticalScrollIndicator(
+                progress = { scrollMetrics.value.first },
+                thumbFraction = { scrollMetrics.value.second },
+                onScrollToFraction = { fraction ->
+                    val totalItems = listState.layoutInfo.totalItemsCount.coerceAtLeast(1)
+                    val visibleItems = listState.layoutInfo.visibleItemsInfo.size.coerceAtLeast(1)
+                    val maxScroll = (totalItems - visibleItems).coerceAtLeast(1)
+                    val target = (fraction * maxScroll).toInt().coerceIn(0, totalItems - 1)
+                    listState.scrollToItem(target)
+                },
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .fillMaxHeight()
+                    .width(18.dp)
+                    .padding(end = 4.dp),
+                testTag = "preview_scrollbar",
+            )
         }
     }
 }
@@ -673,23 +711,27 @@ private fun MarkdownBlockView(
         }
 
         is MarkdownBlock.TaskList -> {
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            // Spacing deliberately identical to BulletList / OrderedList above: same 6dp
+            // column arrangement, no per-row vertical padding, and no
+            // minimumInteractiveComponentSize() (which forces every row to 48dp and is
+            // what produced the gaps). The whole row stays clickable, so the tap target
+            // is the row pitch (~30dp) across the full width.
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 block.items.forEach { task ->
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .minimumInteractiveComponentSize()
-                            .clickable { onToggleTask(task.sourceLineIndex) }
-                            .padding(vertical = 4.dp),
+                            .clickable { onToggleTask(task.sourceLineIndex) },
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Icon(
                             imageVector = if (task.checked) Icons.Outlined.CheckBox else Icons.Outlined.CheckBoxOutlineBlank,
                             contentDescription = if (task.checked) "Completed task" else "Incomplete task",
                             tint = if (task.checked) Color.White else Color(0xFFA3A3A3),
-                            modifier = Modifier.size(22.dp),
+                            modifier = Modifier
+                                .padding(end = 10.dp)
+                                .size(22.dp),
                         )
-                        Spacer(modifier = Modifier.width(10.dp))
                         val text = rememberInlineAnnotatedString(
                             inlines = task.inlines,
                             searchQuery = searchQuery,

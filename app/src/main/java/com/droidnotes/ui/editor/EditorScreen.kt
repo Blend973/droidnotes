@@ -40,7 +40,6 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.layout.LazyLayoutCacheWindow
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -1868,17 +1867,13 @@ private fun MarkdownFormattingBar(
                     // steps, and off-screen tools could not be reached. Scrolling is
                     // locked only while a chip is dragged/settling; the edge auto-scroll
                     // effect above covers reaching off-screen tools mid-drag.
+                    // Note: no custom cacheWindow here — that API does not
+                    // exist in this project's Compose BOM (2024.09). The drag
+                    // machinery above tolerates the dragged item's slot
+                    // leaving the visible items (pointer-based centre), and a
+                    // cancelled drag commits instead of reverting.
                     LazyRow(
                         state = arrangeListState,
-                        // Cache the whole toolbar (only ~30 chips): with the
-                        // default 1-viewport cache the dragged item could be
-                        // recycled/disposed mid-drag once its slot scrolled
-                        // off-screen, cancelling the drag. A generous window
-                        // keeps every chip composed for the whole session.
-                        cacheWindow = LazyLayoutCacheWindow(
-                            ahead = 4000.dp,
-                            behind = 4000.dp,
-                        ),
                         modifier = Modifier.fillMaxWidth(),
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),

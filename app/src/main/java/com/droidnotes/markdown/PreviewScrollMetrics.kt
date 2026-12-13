@@ -413,9 +413,9 @@ internal fun predictPreviewBlockHeightPx(
         is MarkdownBlock.BulletList -> {
             val availablePx = (widthPx - (baseFontPx * 0.6f + inputs.dp(10f))).coerceAtLeast(1f)
             val charsPerLine = sansCharsPerLine(availablePx, baseFontPx)
-            val itemsHeightPx = block.items.sumOf { item ->
-                estimatedLineCount(predictionPlainText(item), charsPerLine) * linePx
-            }.toFloat()
+            val itemsHeightPx = block.items.fold(0f) { acc, item ->
+                acc + estimatedLineCount(predictionPlainText(item), charsPerLine) * linePx
+            }
             itemsHeightPx + (block.items.size - 1).coerceAtLeast(0) * inputs.dp(6f)
         }
 
@@ -436,12 +436,12 @@ internal fun predictPreviewBlockHeightPx(
         is MarkdownBlock.TaskList -> {
             val availablePx = (widthPx - inputs.dp(32f)).coerceAtLeast(1f)
             val charsPerLine = sansCharsPerLine(availablePx, baseFontPx)
-            val itemsHeightPx = block.items.sumOf { task ->
-                maxOf(
+            val itemsHeightPx = block.items.fold(0f) { acc, task ->
+                acc + maxOf(
                     estimatedLineCount(predictionPlainText(task.inlines), charsPerLine) * linePx,
                     inputs.dp(22f),
                 )
-            }.toFloat()
+            }
             itemsHeightPx + (block.items.size - 1).coerceAtLeast(0) * inputs.dp(6f)
         }
 

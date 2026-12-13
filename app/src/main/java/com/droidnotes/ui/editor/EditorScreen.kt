@@ -40,6 +40,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.layout.LazyLayoutCacheWindow
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -1582,7 +1583,16 @@ private fun MarkdownFormattingBar(
     val isDragActiveState = remember { mutableStateOf(false) }
     val dragOffsetPxState = remember { mutableStateOf(0f) }
     val dragPointerXState = remember { mutableStateOf(0f) }
-    val dragStartOrderState = remember { mutableStateOf<List<String>?>(null) }
+    // Finger position within the dragged chip (invariant while dragging) and
+    // the chip's width, captured at drag start so the chip's visual centre
+    // can be derived from the pointer even when its layout slot has scrolled
+    // out of the list's visible items.
+    val dragGrabOffsetPxState = remember { mutableStateOf(0f) }
+    val dragItemWidthPxState = remember { mutableStateOf(0f) }
+    // Last laid-out width per tool id (plain map: written/read only from drag
+    // handlers, never composed), for crossed-item compensation when a crossed
+    // item is not currently laid out.
+    val toolbarItemWidthsPx = remember { mutableMapOf<String, Float>() }
     val wasArrangingState = remember { mutableStateOf(false) }
     val density = LocalDensity.current
     val toolbarItemSpacingPx = with(density) { 8.dp.toPx() }
@@ -1602,7 +1612,6 @@ private fun MarkdownFormattingBar(
             draggedIdState.value = null
             isDragActiveState.value = false
             dragOffsetPxState.value = 0f
-            dragStartOrderState.value = null
         }
     }
 
@@ -1663,8 +1672,8 @@ private fun MarkdownFormattingBar(
         return valid + defaults.filterNot { it in valid }
     }
 
-    fun visibleToolbarBounds(): List<ToolbarItemBounds> =
-        arrangeListState.layoutInfo.visibleItemsInfo.map { item ->
+    fun visibleToolbarBounds(): List<ToolbarItemBounds> {
+        val bounds = arrangeListState.layoutInfo.visibleItemsInfo.map { item ->
             ToolbarItemBounds(
                 id = item.key.toString(),
                 index = item.index,
@@ -1672,12 +1681,26 @@ private fun MarkdownFormattingBar(
                 sizePx = item.size.toFloat(),
             )
         }
+        bounds.forEach { toolbarItemWidthsPx[it.id] = it.sizePx }
+        return bounds
+    }
 
     fun moveDraggedItemIfNeeded() {
         val draggedId = draggedIdState.value ?: return
         val bounds = visibleToolbarBounds()
-        val dragged = bounds.firstOrNull { it.id == draggedId } ?: return
-        val visualCenterPx = dragged.offsetPx + dragOffsetPxState.value + dragged.sizePx / 2f
+        val boundsByIndex = bounds.associateBy { it.index }
+        val dragged = bounds.firstOrNull { it.id == draggedId }
+        // Visual centre from the laid-out slot when available; otherwise from
+        // the pointer (start position + accumulated finger movement), which
+        // stays valid after the slot itself has scrolled out of the visible
+        // items — the previous early-return here is what made tools stop
+        // mid-drag at the viewport edge.
+        val itemWidthPx = dragged?.sizePx ?: dragItemWidthPxState.value
+        val visualCenterPx = if (dragged != null) {
+            dragged.offsetPx + dragOffsetPxState.value + dragged.sizePx / 2f
+        } else {
+            dragPointerXState.value - dragGrabOffsetPxState.value + itemWidthPx / 2f
+        }
         val target = toolbarDragTarget(bounds, draggedId, visualCenterPx) ?: return
 
         val ids = effectiveOrderIds()
@@ -1686,13 +1709,15 @@ private fun MarkdownFormattingBar(
         if (fromIndex < 0 || toIndex < 0 || fromIndex == toIndex) return
 
         val movingRight = toIndex > fromIndex
-        val crossedSizesPx = bounds.filter { itemBounds ->
-            if (movingRight) {
-                itemBounds.index in (fromIndex + 1)..toIndex
-            } else {
-                itemBounds.index in toIndex until fromIndex
-            }
-        }.map { it.sizePx }
+        val crossedIndices = if (movingRight) {
+            (fromIndex + 1)..toIndex
+        } else {
+            toIndex until fromIndex
+        }
+        val crossedSizesPx = crossedIndices.mapNotNull { crossedIndex ->
+            boundsByIndex[crossedIndex]?.sizePx
+                ?: ids.getOrNull(crossedIndex)?.let { toolbarItemWidthsPx[it] }
+        }
         // Keep the chip exactly under the finger across the slot change.
         dragOffsetPxState.value = adjustToolbarDragOffset(
             dragOffsetPx = dragOffsetPxState.value,
@@ -1704,23 +1729,28 @@ private fun MarkdownFormattingBar(
     }
 
     fun startToolbarDrag(itemId: String, pointerOffsetInItemPx: Float) {
-        dragStartOrderState.value = effectiveOrderIds()
         draggedIdState.value = itemId
         isDragActiveState.value = true
         dragOffsetPxState.value = 0f
-        val itemOffsetPx = arrangeListState.layoutInfo.visibleItemsInfo
-            .firstOrNull { it.key == itemId }?.offset?.toFloat() ?: 0f
+        dragGrabOffsetPxState.value = pointerOffsetInItemPx
+        val draggedInfo = arrangeListState.layoutInfo.visibleItemsInfo
+            .firstOrNull { it.key == itemId }
+        dragItemWidthPxState.value = draggedInfo?.size?.toFloat()
+            ?: toolbarItemWidthsPx[itemId]
+            ?: 0f
+        if (draggedInfo != null) {
+            toolbarItemWidthsPx[itemId] = draggedInfo.size.toFloat()
+        }
+        val itemOffsetPx = draggedInfo?.offset?.toFloat() ?: 0f
         dragPointerXState.value = itemOffsetPx + pointerOffsetInItemPx
     }
 
     fun dragToolbarItem(change: PointerInputChange, dragAmount: Offset) {
-        val draggedId = draggedIdState.value ?: return
+        if (draggedIdState.value == null) return
         dragOffsetPxState.value += dragAmount.x
-        val draggedInfo = arrangeListState.layoutInfo.visibleItemsInfo
-            .firstOrNull { it.key == draggedId }
-        if (draggedInfo != null) {
-            dragPointerXState.value = draggedInfo.offset + change.position.x
-        }
+        // Track the finger in viewport coordinates purely from its own
+        // movement, independent of where the chip's slot currently lies.
+        dragPointerXState.value += dragAmount.x
         moveDraggedItemIfNeeded()
     }
 
@@ -1729,9 +1759,11 @@ private fun MarkdownFormattingBar(
     }
 
     fun cancelToolbarDrag() {
-        // A cancelled drag (e.g. the gesture was taken away) restores the
-        // order from before the drag instead of leaving a partial move.
-        dragStartOrderState.value?.let { localOrderState.value = it }
+        // A cancelled drag (detector interrupted, item recycled, …) drops the
+        // chip where it currently is, exactly like a normal release. The
+        // previous behaviour restored the drag-start order here, which made
+        // tools visibly snap back to their initial position whenever the
+        // gesture was cancelled mid-drag.
         isDragActiveState.value = false
     }
 
@@ -1745,11 +1777,16 @@ private fun MarkdownFormattingBar(
             withFrameNanos {}
             if (!isDragActiveState.value) break
             val dragged = visibleToolbarBounds()
-                .firstOrNull { it.id == draggedIdState.value } ?: continue
-            val visualLeftPx = dragged.offsetPx + dragOffsetPxState.value
+                .firstOrNull { it.id == draggedIdState.value }
+            // Fall back to pointer-derived visual bounds when the dragged
+            // item's slot is outside the visible items (edge auto-scroll must
+            // keep working in exactly that situation).
+            val itemWidthPx = dragged?.sizePx ?: dragItemWidthPxState.value
+            val visualLeftPx = dragged?.let { it.offsetPx + dragOffsetPxState.value }
+                ?: (dragPointerXState.value - dragGrabOffsetPxState.value)
             val deltaPx = toolbarAutoScrollDeltaPx(
                 visualLeftPx = visualLeftPx,
-                visualRightPx = visualLeftPx + dragged.sizePx,
+                visualRightPx = visualLeftPx + itemWidthPx,
                 pointerXPx = dragPointerXState.value,
                 viewportWidthPx = arrangeListState.layoutInfo.viewportSize.width.toFloat(),
                 edgeZonePx = autoScrollEdgePx,
@@ -1786,7 +1823,6 @@ private fun MarkdownFormattingBar(
             }
         }
         draggedIdState.value = null
-        dragStartOrderState.value = null
     }
 
     CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
@@ -1834,6 +1870,15 @@ private fun MarkdownFormattingBar(
                     // effect above covers reaching off-screen tools mid-drag.
                     LazyRow(
                         state = arrangeListState,
+                        // Cache the whole toolbar (only ~30 chips): with the
+                        // default 1-viewport cache the dragged item could be
+                        // recycled/disposed mid-drag once its slot scrolled
+                        // off-screen, cancelling the drag. A generous window
+                        // keeps every chip composed for the whole session.
+                        cacheWindow = LazyLayoutCacheWindow(
+                            ahead = 4000.dp,
+                            behind = 4000.dp,
+                        ),
                         modifier = Modifier.fillMaxWidth(),
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),

@@ -18,9 +18,11 @@ class PreviewScrollMetricsTest {
         viewportHeightPx: Float = 100f,
         itemSpacingPx: Float = 0f,
         contentVerticalPaddingPx: Float = 0f,
-        fallbackBlockHeightPx: Float = 50f,
+        predictedBlockHeightsPx: List<Float>? = null,
     ): PreviewScrollMetrics = computePreviewScrollMetrics(
         blockItemHeightsPx = blockItemHeightsPx,
+        predictedBlockHeightsPx = predictedBlockHeightsPx
+            ?: blockItemHeightsPx.map { measured -> measured ?: 50f },
         trailingSpacerHeightPx = trailingSpacerHeightPx,
         viewportHeightPx = viewportHeightPx,
         firstVisibleItemIndex = firstVisibleItemIndex,
@@ -29,7 +31,6 @@ class PreviewScrollMetricsTest {
         canScrollForward = canScrollForward,
         itemSpacingPx = itemSpacingPx,
         contentVerticalPaddingPx = contentVerticalPaddingPx,
-        fallbackBlockHeightPx = fallbackBlockHeightPx,
     )
 
     @Test
@@ -64,12 +65,17 @@ class PreviewScrollMetricsTest {
     }
 
     @Test
-    fun unmeasuredItemsUseGlobalAverageOfAllMeasuredHeights() {
-        // Measured heights are 100 and 300 (average 200), even though the
-        // currently visible item (index 2) has never been measured.
+    fun unmeasuredItemsUsePredictedHeights() {
+        // Blocks 1 and 2 have never been measured; their predicted heights
+        // (200 each, as the predictor would estimate for them) are used, so
+        // the metrics are already final before any scrolling happens.
         val heights = listOf(100f, null, null, 300f)
 
-        val metrics = computeMetrics(heights, firstVisibleItemIndex = 2)
+        val metrics = computeMetrics(
+            heights,
+            firstVisibleItemIndex = 2,
+            predictedBlockHeightsPx = listOf(100f, 200f, 200f, 300f),
+        )
 
         assertEquals(800f, metrics.totalHeightPx, 0.0001f)
         assertEquals(0.125f, metrics.thumbFraction, 0.0001f)
@@ -81,7 +87,7 @@ class PreviewScrollMetricsTest {
         val metrics = computeMetrics(
             blockItemHeightsPx = listOf(null, null),
             viewportHeightPx = 80f,
-            fallbackBlockHeightPx = 80f,
+            predictedBlockHeightsPx = listOf(80f, 80f),
         )
 
         assertEquals(160f, metrics.totalHeightPx, 0.0001f)
@@ -124,7 +130,7 @@ class PreviewScrollMetricsTest {
                 trailingSpacerHeightPx = 0f,
                 maxScrollPx = current.maxScrollPx,
                 itemSpacingPx = 0f,
-                fallbackBlockHeightPx = 50f,
+                predictedBlockHeightsPx = heights,
             )
             val afterDrag = computeMetrics(
                 heights,

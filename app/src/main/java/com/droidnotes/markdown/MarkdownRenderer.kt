@@ -209,24 +209,58 @@ fun MarkdownPreview(
         val itemSpacingPx = with(density) { 12.dp.toPx() }
         val verticalContentPaddingPx = with(density) { 28.dp.toPx() }
         val trailingSpacerHeightPx = with(density) { 48.dp.toPx() }
-        // Rough one-line height, used only for items before the first
-        // measurement exists (when the scrollbar is not yet being shown).
-        val fallbackBlockHeightPx = with(density) {
-            (preferences.previewFontSizeSp * preferences.lineSpacingMultiplier).dp.toPx()
+        // Per-block height predictions for items the lazy list has not
+        // measured yet, computed from each block's type/content and the
+        // renderer's own layout constants. This makes the scrollbar metrics
+        // close to final from the first scroll instead of drifting as more
+        // items get measured (measured heights still override predictions).
+        // Reading the width through derivedStateOf keeps recomposition to
+        // actual width changes (rotation / split toggle), not every scroll.
+        val viewportWidthPx by remember(listState) {
+            derivedStateOf { listState.layoutInfo.viewportSize.width }
+        }
+        val predictedHeightsPx = remember(
+            document.blocks,
+            viewportWidthPx,
+            preferences.previewFontSizeSp,
+            preferences.lineSpacingMultiplier,
+            preferences.renderLatex,
+            preferences.renderCharts,
+            onEditBlock != null,
+            density.density,
+            density.fontScale,
+        ) {
+            val contentWidthPx = if (viewportWidthPx > 0) {
+                viewportWidthPx - with(density) { 32.dp.toPx() }
+            } else {
+                with(density) { 320.dp.toPx() }
+            }
+            val inputs = PreviewBlockHeightInputs(
+                contentWidthPx = contentWidthPx.coerceAtLeast(1f),
+                baseFontSizeSp = preferences.previewFontSizeSp,
+                lineSpacingMultiplier = preferences.lineSpacingMultiplier,
+                spPx = density.density * density.fontScale,
+                dpPx = density.density,
+                renderLatex = preferences.renderLatex,
+                renderCharts = preferences.renderCharts,
+                hasEditWrapper = onEditBlock != null,
+            )
+            document.blocks.map { block -> predictPreviewBlockHeightPx(block, inputs) }
         }
         val scrollMetrics = remember(
             listState,
             itemKeys,
+            predictedHeightsPx,
             itemSpacingPx,
             verticalContentPaddingPx,
             trailingSpacerHeightPx,
-            fallbackBlockHeightPx,
         ) {
             derivedStateOf {
                 // Subscribe to measured-height updates.
                 measuredHeightsVersion.value
                 computePreviewScrollMetrics(
                     blockItemHeightsPx = itemKeys.map { key -> measuredHeightsPx[key] },
+                    predictedBlockHeightsPx = predictedHeightsPx,
                     trailingSpacerHeightPx = trailingSpacerHeightPx,
                     viewportHeightPx = listState.layoutInfo.viewportSize.height.toFloat(),
                     firstVisibleItemIndex = listState.firstVisibleItemIndex,
@@ -235,7 +269,6 @@ fun MarkdownPreview(
                     canScrollForward = listState.canScrollForward,
                     itemSpacingPx = itemSpacingPx,
                     contentVerticalPaddingPx = verticalContentPaddingPx,
-                    fallbackBlockHeightPx = fallbackBlockHeightPx,
                 )
             }
         }
@@ -259,10 +292,10 @@ fun MarkdownPreview(
                     val target = previewScrollTargetForFraction(
                         fraction = fraction,
                         blockItemHeightsPx = itemKeys.map { key -> measuredHeightsPx[key] },
+                        predictedBlockHeightsPx = predictedHeightsPx,
                         trailingSpacerHeightPx = trailingSpacerHeightPx,
                         maxScrollPx = scrollMetrics.value.maxScrollPx,
                         itemSpacingPx = itemSpacingPx,
-                        fallbackBlockHeightPx = fallbackBlockHeightPx,
                     )
                     listState.scrollToItem(target.index, target.scrollOffsetPx)
                 },

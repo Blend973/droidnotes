@@ -46,11 +46,30 @@ internal data class ToolbarItemBounds(
 internal fun toolbarDragTarget(
     itemBounds: List<ToolbarItemBounds>,
     draggedId: String,
+    draggedIndex: Int,
     draggedVisualCenterPx: Float,
-): ToolbarItemBounds? = itemBounds.firstOrNull { bounds ->
-    bounds.id != draggedId &&
-        draggedVisualCenterPx >= bounds.offsetPx &&
-        draggedVisualCenterPx < bounds.offsetPx + bounds.sizePx
+) : ToolbarItemBounds? {
+    if (draggedIndex < 0) return null
+
+    // Moving right: select the furthest item whose midpoint
+    // has been crossed.
+    val crossedRight = itemBounds.asSequence()
+        .filter { it.id != draggedId && it.index > draggedIndex }
+        .filter {
+            draggedVisualCenterPx >= it.offsetPx + it.sizePx / 2f
+        }
+        .maxByOrNull { it.index }
+
+    if (crossedRight != null) return crossedRight
+
+    // Moving left: require crossing the previous item's midpoint.
+    // Mere overlap must not reverse an already completed reorder.
+    return itemBounds.asSequence()
+        .filter { it.id != draggedId && it.index < draggedIndex }
+        .filter {
+            draggedVisualCenterPx <= it.offsetPx + it.sizePx / 2f
+        }
+        .minByOrNull { it.index }
 }
 
 /**

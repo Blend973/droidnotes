@@ -1686,44 +1686,61 @@ private fun MarkdownFormattingBar(
 
     fun moveDraggedItemIfNeeded() {
         val draggedId = draggedIdState.value ?: return
-        val bounds = visibleToolbarBounds()
-        val boundsByIndex = bounds.associateBy { it.index }
-        val dragged = bounds.firstOrNull { it.id == draggedId }
-        // Visual centre from the laid-out slot when available; otherwise from
-        // the pointer (start position + accumulated finger movement), which
-        // stays valid after the slot itself has scrolled out of the visible
-        // items — the previous early-return here is what made tools stop
-        // mid-drag at the viewport edge.
-        val itemWidthPx = dragged?.sizePx ?: dragItemWidthPxState.value
-        val visualCenterPx = if (dragged != null) {
-            dragged.offsetPx + dragOffsetPxState.value + dragged.sizePx / 2f
-        } else {
-            dragPointerXState.value - dragGrabOffsetPxState.value + itemWidthPx / 2f
-        }
-        val target = toolbarDragTarget(bounds, draggedId, visualCenterPx) ?: return
-
         val ids = effectiveOrderIds()
         val fromIndex = ids.indexOf(draggedId)
+        if (fromIndex < 0) return
+
+        val bounds = visibleToolbarBounds()
+
+        // LazyRow layout information can temporarily describe
+        // the preceding order during placement animations.
+        if (bounds.any { ids.getOrNull(it.index) != it.id }) return
+
+        val boundsById = bounds.associateBy { it.id }
+
+        // Finger position is authoritative, not the animated
+        // position of the dragged LazyRow item.
+        val itemWidthPx =
+            boundsById[draggedId]?.sizePx ?: dragItemWidthPxState.value
+
+        val visualCenterPx =
+            dragPointerXState.value -
+                dragGrabOffsetPxState.value +
+                itemWidthPx / 2f
+
+        val target = toolbarDragTarget(
+            itemBounds = bounds,
+            draggedId = draggedId,
+            draggedIndex = fromIndex,
+            draggedVisualCenterPx = visualCenterPx,
+        ) ?: return
+
         val toIndex = ids.indexOf(target.id)
-        if (fromIndex < 0 || toIndex < 0 || fromIndex == toIndex) return
+        if (toIndex < 0 || fromIndex == toIndex) return
 
         val movingRight = toIndex > fromIndex
-        val crossedIndices = if (movingRight) {
-            (fromIndex + 1)..toIndex
+
+        val crossedIds = if (movingRight) {
+            ids.subList(fromIndex + 1, toIndex + 1)
         } else {
-            toIndex until fromIndex
+            ids.subList(toIndex, fromIndex)
         }
-        val crossedSizesPx = crossedIndices.mapNotNull { crossedIndex ->
-            boundsByIndex[crossedIndex]?.sizePx
-                ?: ids.getOrNull(crossedIndex)?.let { toolbarItemWidthsPx[it] }
+
+        // Resolve dimensions using stable IDs. Never substitute a
+        // different tool's width based on a stale layout index.
+        val crossedSizesPx = crossedIds.map { crossedId ->
+            boundsById[crossedId]?.sizePx
+                ?: toolbarItemWidthsPx[crossedId]
+                ?: return
         }
-        // Keep the chip exactly under the finger across the slot change.
+
         dragOffsetPxState.value = adjustToolbarDragOffset(
             dragOffsetPx = dragOffsetPxState.value,
             crossedItemSizesPx = crossedSizesPx,
             itemSpacingPx = toolbarItemSpacingPx,
             movingRight = movingRight,
         )
+
         localOrderState.value = moveToolbarItem(ids, draggedId, toIndex)
     }
 
@@ -1781,8 +1798,10 @@ private fun MarkdownFormattingBar(
             // item's slot is outside the visible items (edge auto-scroll must
             // keep working in exactly that situation).
             val itemWidthPx = dragged?.sizePx ?: dragItemWidthPxState.value
-            val visualLeftPx = dragged?.let { it.offsetPx + dragOffsetPxState.value }
-                ?: (dragPointerXState.value - dragGrabOffsetPxState.value)
+            // Use the pointer's viewport position consistently.
+            // Layout offsets can be stale during placement animations.
+            val visualLeftPx =
+                dragPointerXState.value - dragGrabOffsetPxState.value
             val deltaPx = toolbarAutoScrollDeltaPx(
                 visualLeftPx = visualLeftPx,
                 visualRightPx = visualLeftPx + itemWidthPx,

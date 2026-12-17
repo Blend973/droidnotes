@@ -20,23 +20,43 @@ class ToolbarReorderTest {
     )
 
     @Test
-    fun dragTargetIsItemContainingVisualCenterExcludingDragged() {
-        // Centre still over the dragged chip's own slot: no target.
-        assertNull(toolbarDragTarget(bounds, draggedId = "a", draggedVisualCenterPx = 40f))
-        // Centre over the next chip: that chip is the target.
-        assertEquals("b", toolbarDragTarget(bounds, "a", 90f)?.id)
-        // Multi-step jump: centre lands two slots away in one fast move.
-        assertEquals("c", toolbarDragTarget(bounds, "a", 200f)?.id)
-        // Centre over the dragged chip itself when another chip is dragged.
-        assertNull(toolbarDragTarget(bounds, draggedId = "b", draggedVisualCenterPx = 90f))
+    fun dragTargetRequiresCrossingTargetMidpoint() {
+        // A: [0,80), B: [88,148), C: [156,256).
+        assertNull(toolbarDragTarget(bounds, "a", 0, 90f))
+        assertEquals("b", toolbarDragTarget(bounds, "a", 0, 118f)?.id)
+        assertEquals("c", toolbarDragTarget(bounds, "a", 0, 220f)?.id)
+        assertEquals("c", toolbarDragTarget(bounds, "a", 0, 500f)?.id)
     }
 
     @Test
-    fun dragTargetIsNullInSpacingGapsAndOutsideLaidOutItems() {
-        // Gap between a and b is [80, 88).
-        assertNull(toolbarDragTarget(bounds, "a", 84f))
-        assertNull(toolbarDragTarget(bounds, "a", 500f))
-        assertNull(toolbarDragTarget(bounds, "a", -10f))
+    fun dragTargetUsesOppositeDirectionWhenMovingLeft() {
+        assertEquals("a", toolbarDragTarget(bounds, "b", 1, 40f)?.id)
+        assertNull(toolbarDragTarget(bounds, "b", 1, 70f))
+    }
+
+    @Test
+    fun passedItemDoesNotBecomeReverseTargetWhileStillOverlapping() {
+        val before = listOf(
+            ToolbarItemBounds("a", 0, 0f, 80f),
+            ToolbarItemBounds("b", 1, 88f, 200f),
+        )
+
+        assertEquals("b", toolbarDragTarget(before, "a", 0, 190f)?.id)
+
+        // After reorder, A is at [208,288) and B at [0,200).
+        // The dragged centre remains inside B but must not reverse.
+        val after = listOf(
+            ToolbarItemBounds("b", 0, 0f, 200f),
+            ToolbarItemBounds("a", 1, 208f, 80f),
+        )
+
+        assertNull(toolbarDragTarget(after, "a", 1, 190f))
+    }
+
+    @Test
+    fun dragTargetIsNullInSpacingGapsAndBeforeFirstItem() {
+        assertNull(toolbarDragTarget(bounds, "a", 0, 84f))
+        assertNull(toolbarDragTarget(bounds, "a", 0, -10f))
     }
 
     @Test

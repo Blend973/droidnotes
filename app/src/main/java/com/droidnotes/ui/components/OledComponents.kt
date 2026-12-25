@@ -1,5 +1,6 @@
 package com.droidnotes.ui.components
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.IndicationNodeFactory
 import androidx.compose.foundation.background
@@ -12,8 +13,10 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -29,8 +32,12 @@ import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.onFocusChanged
@@ -45,6 +52,7 @@ import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.node.DelegatableNode
 import androidx.compose.ui.node.DrawModifierNode
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
@@ -167,6 +175,46 @@ fun Modifier.trackFocusBounds(): Modifier {
                 registry.unregister(key)
             }
         }
+}
+
+/**
+ * Drops focus from a search input when the user presses Back or dismisses the
+ * soft keyboard via Back while the field is focused.
+ */
+@Composable
+fun Modifier.dropFocusOnBack(
+    registerBackHandler: Boolean = true,
+    onFocusChange: (Boolean) -> Unit = {},
+): Modifier {
+    val focusManager = LocalFocusManager.current
+    val keyboard = LocalSoftwareKeyboardController.current
+    val density = LocalDensity.current
+    val isImeVisible = WindowInsets.ime.getBottom(density) > 0
+    var isFocused by remember { mutableStateOf(false) }
+    var wasImeVisibleWhileFocused by remember { mutableStateOf(false) }
+
+    LaunchedEffect(isFocused, isImeVisible) {
+        if (!isFocused) {
+            wasImeVisibleWhileFocused = false
+        } else if (isImeVisible) {
+            wasImeVisibleWhileFocused = true
+        } else if (wasImeVisibleWhileFocused) {
+            wasImeVisibleWhileFocused = false
+            focusManager.clearFocus(force = true)
+        }
+    }
+
+    if (registerBackHandler) {
+        BackHandler(enabled = isFocused) {
+            focusManager.clearFocus(force = true)
+            keyboard?.hide()
+        }
+    }
+
+    return this.onFocusChanged { state ->
+        isFocused = state.isFocused
+        onFocusChange(state.isFocused)
+    }
 }
 
 @Composable

@@ -3,6 +3,7 @@ package com.droidnotes.ui.editor
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ContentResolver
+import android.content.Intent
 import android.graphics.BitmapFactory
 import android.net.Uri
 import androidx.compose.ui.text.TextRange
@@ -14,6 +15,7 @@ import com.droidnotes.data.db.EditorViewMode
 import com.droidnotes.data.prefs.EditorPreferences
 import com.droidnotes.data.prefs.PreferencesRepository
 import com.droidnotes.data.repo.NotesRepository
+import com.droidnotes.export.ExportFormat
 import com.droidnotes.export.NoteExporter
 import com.droidnotes.markdown.HtmlClipboardConverter
 import com.droidnotes.markdown.MarkdownDocument
@@ -753,6 +755,43 @@ class EditorViewModel(
                 it.copy(statusBanner = if (res.isSuccess) "Exported PDF (.pdf)" else "PDF export failed")
             }
         }
+    }
+
+    fun shareText(title: String, text: String, onReady: (Intent) -> Unit) {
+        if (text.isBlank()) {
+            draft.update { it.copy(statusBanner = "Nothing to share") }
+            return
+        }
+        onReady(exporter.buildShareTextIntent(title.ifBlank { "Note" }, text))
+    }
+
+    fun shareFile(
+        title: String,
+        content: String,
+        format: ExportFormat,
+        fileNameOverride: String? = null,
+        onReady: (Intent) -> Unit,
+    ) {
+        if (content.isBlank()) {
+            draft.update { it.copy(statusBanner = "Nothing to share") }
+            return
+        }
+        viewModelScope.launch {
+            exporter.prepareSharedFile(
+                title = title.ifBlank { "Note" },
+                content = content,
+                format = format,
+                fileNameOverride = fileNameOverride,
+            ).onSuccess { uri ->
+                onReady(exporter.buildShareFilesIntent(listOf(uri), format, title.ifBlank { "Note" }))
+            }.onFailure {
+                draft.update { it.copy(statusBanner = "Share failed") }
+            }
+        }
+    }
+
+    fun showBanner(message: String) {
+        draft.update { it.copy(statusBanner = message) }
     }
 
     fun openOrCreateWikiLink(targetTitle: String, onOpenNote: (String) -> Unit) {

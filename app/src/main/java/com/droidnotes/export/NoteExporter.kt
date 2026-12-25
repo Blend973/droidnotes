@@ -1,6 +1,8 @@
 package com.droidnotes.export
 
+import android.content.ClipData
 import android.content.Context
+import android.content.Intent
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
@@ -15,6 +17,7 @@ import android.provider.DocumentsContract.Document
 import android.text.Layout
 import android.text.StaticLayout
 import android.text.TextPaint
+import androidx.core.content.FileProvider
 import com.droidnotes.data.repo.NotesRepository
 import com.droidnotes.markdown.HtmlClipboardConverter
 import com.droidnotes.markdown.LatexEngine
@@ -24,10 +27,17 @@ import com.droidnotes.markdown.MarkdownParser
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.BufferedReader
+import java.io.File
 import java.io.InputStreamReader
 import java.util.Locale
 
 enum class ExportFormat { MARKDOWN, HTML, PDF }
+
+private const val SHARED_NOTES_DIR = "shared_notes"
+private const val SHARED_CACHE_MAX_AGE_MS = 24L * 60L * 60L * 1000L
+
+fun launchShareIntent(context: Context, intent: Intent): Boolean =
+    runCatching { context.startActivity(intent) }.isSuccess
 
 data class BatchExportResult(val succeeded: Int, val failed: Int)
 
@@ -393,6 +403,134 @@ class NoteExporter(
             }
         }
         BatchExportResult(written, failed)
+    }
+
+    suspend fun prepareSharedFile(
+        title: String,
+        content: String,
+        format: ExportFormat,
+        fileNameOverride: String? = null,
+    ): Result<Uri> = prepareSharedFiles(
+        notes = listOf(title to content),
+        format = format,
+        singleFileNameOverride = fileNameOverride,
+    ).mapCatching { uris ->
+        uris.firstOrNull() ?: error("No file generated to share")
+    }
+
+    suspend fun prepareSharedFiles(
+        notes: List<Pair<String, String>>,
+        format: ExportFormat,
+        singleFileNameOverride: String? = null,
+    ): Result<List<Uri>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val sharedRoot = File(context.cacheDir, SHARED_NOTES_DIR).apply { mkdirs() }
+            cleanupOldSharedFiles(sharedRoot)
+            val batchDir = File(sharedRoot, System.currentTimeMillis().toString()).apply { mkdirs() }
+            val extension = when (format) {
+                ExportFormat.MARKDOWN -> "md"
+                ExportFormat.HTML -> "html"
+                ExportFormat.PDF -> "pdf"
+            }
+            val authority = "${context.packageName}.fileprovider"
+            val usedNames = mutableSetOf<String>()
+            val uris = ArrayList<Uri>(notes.size)
+
+            for ((title, content) in notes) {
+                val baseName = if (notes.size == 1 && !singleFileNameOverride.isNullOrBlank()) {
+                    safeFileName(singleFileNameOverride)
+                } else {
+                    safeFileName(title)
+                }
+                var fileName = "$baseName.$extension"
+                var suffix = 1
+                while (!usedNames.add(fileName.lowercase(Locale.ROOT))) {
+                    fileName = "$baseName ($suffix).$extension"
+                    suffix++
+                }
+                val outFile = File(batchDir, fileName)
+                when (format) {
+                    ExportFormat.MARKDOWN -> outFile.writeText(content, Charsets.UTF_8)
+                    ExportFormat.HTML -> {
+                        val doc = withContext(Dispatchers.Default) { MarkdownParser.parse(content) }
+                        val html = HtmlClipboardConverter.markdownToHtml(title, doc)
+                        outFile.writeText(html, Charsets.UTF_8)
+                    }
+                    ExportFormat.PDF -> {
+                        val pdfResult = exportPdf(Uri.fromFile(outFile), title, content)
+                        if (pdfResult.isFailure) {
+                            throw pdfResult.exceptionOrNull() ?: IllegalStateException("PDF export failed")
+                        }
+                    }
+                }
+                uris.add(FileProvider.getUriForFile(context, authority, outFile))
+            }
+            uris
+        }
+    }
+
+    fun buildShareTextIntent(subject: String, text: String): Intent {
+        val sendIntent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_SUBJECT, subject)
+            putExtra(Intent.EXTRA_TEXT, text)
+        }
+        return Intent.createChooser(sendIntent, "Share")
+    }
+
+    fun buildShareNotesTextIntent(notes: List<Pair<String, String>>): Intent {
+        return if (notes.size == 1) {
+            val (title, content) = notes.first()
+            val body = content.ifBlank { title }
+            buildShareTextIntent(title.ifBlank { "Note" }, body)
+        } else {
+            val combined = notes.joinToString("\n\n---\n\n") { (title, content) ->
+                val heading = title.ifBlank { "Untitled Note" }
+                if (content.isNotBlank()) "# $heading\n\n$content" else "# $heading"
+            }
+            buildShareTextIntent("${notes.size} notes", combined)
+        }
+    }
+
+    fun buildShareFilesIntent(uris: List<Uri>, format: ExportFormat, subject: String): Intent {
+        val mimeType = when (format) {
+            ExportFormat.MARKDOWN -> "text/markdown"
+            ExportFormat.HTML -> "text/html"
+            ExportFormat.PDF -> "application/pdf"
+        }
+        val sendIntent = if (uris.size == 1) {
+            Intent(Intent.ACTION_SEND).apply {
+                type = mimeType
+                putExtra(Intent.EXTRA_STREAM, uris.first())
+                putExtra(Intent.EXTRA_SUBJECT, subject)
+                clipData = ClipData.newUri(context.contentResolver, subject, uris.first())
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+        } else {
+            val clip = ClipData.newUri(context.contentResolver, subject, uris.first())
+            for (i in 1 until uris.size) {
+                clip.addItem(ClipData.Item(uris[i]))
+            }
+            Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+                type = mimeType
+                putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(uris))
+                putExtra(Intent.EXTRA_SUBJECT, subject)
+                clipData = clip
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+        }
+        return Intent.createChooser(sendIntent, "Share").apply {
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+    }
+
+    private fun cleanupOldSharedFiles(rootDir: File) {
+        val cutoffMs = System.currentTimeMillis() - SHARED_CACHE_MAX_AGE_MS
+        rootDir.listFiles()?.forEach { child ->
+            if (child.lastModified() < cutoffMs) {
+                child.deleteRecursively()
+            }
+        }
     }
 
     /** Returns display names currently present in the chosen SAF directory. */

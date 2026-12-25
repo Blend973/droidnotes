@@ -65,6 +65,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.droidnotes.R
 import com.droidnotes.ui.components.NoIndication
+import com.droidnotes.ui.components.dropFocusOnBack
 import com.droidnotes.ui.components.trackFocusBounds
 import com.droidnotes.ui.theme.JetBrainsMonoFamily
 import kotlin.math.abs
@@ -556,6 +557,7 @@ fun GraphScreen(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .trackFocusBounds()
+                                .dropFocusOnBack()
                                 .testTag("graph_filter_input"),
                         )
                     }

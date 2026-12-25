@@ -29,6 +29,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -48,6 +49,7 @@ import androidx.compose.material.icons.outlined.FileOpen
 import androidx.compose.material.icons.outlined.FileUpload
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.SelectAll
+import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.FloatingActionButtonDefaults
 import androidx.compose.material3.HorizontalDivider
@@ -91,10 +93,12 @@ import com.droidnotes.data.db.SortOrder
 import com.droidnotes.data.templates.NoteTemplate
 import com.droidnotes.data.templates.NoteTemplates
 import com.droidnotes.export.ExportFormat
+import com.droidnotes.export.launchShareIntent
 import com.droidnotes.markdown.applySearchHighlight
 import com.droidnotes.ui.components.OledConfirmDialog
 import com.droidnotes.ui.components.OledPopupMenu
 import com.droidnotes.ui.components.OledPopupMenuItem
+import com.droidnotes.ui.components.dropFocusOnBack
 import com.droidnotes.ui.components.trackFocusBounds
 import com.droidnotes.ui.theme.JetBrainsMonoFamily
 import kotlinx.coroutines.delay
@@ -130,10 +134,24 @@ fun LibraryScreen(
     }
     var showSortMenu by remember { mutableStateOf(false) }
     var showExportMenu by remember { mutableStateOf(false) }
+    var showShareMenu by remember { mutableStateOf(false) }
     var pendingExportFormat by remember { mutableStateOf<ExportFormat?>(null) }
     var showTemplateDialog by remember { mutableStateOf(false) }
     var pendingDeleteNoteId by remember { mutableStateOf<String?>(null) }
     var confirmBatchDelete by remember { mutableStateOf(false) }
+    val notesListState = rememberLazyListState()
+    val keywordListState = rememberLazyListState()
+    var previousSortOrder by remember { mutableStateOf<SortOrder?>(null) }
+
+    LaunchedEffect(state.sortOrder, state.isLoading) {
+        if (!state.isLoading) {
+            if (previousSortOrder != null && previousSortOrder != state.sortOrder) {
+                notesListState.requestScrollToItem(0, 0)
+                keywordListState.requestScrollToItem(0, 0)
+            }
+            previousSortOrder = state.sortOrder
+        }
+    }
 
     val importLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenMultipleDocuments(),
@@ -225,6 +243,74 @@ fun LibraryScreen(
                         )
                     }
                     Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box {
+                            IconButton(
+                                onClick = { showShareMenu = true },
+                                enabled = state.selectedNoteIds.isNotEmpty(),
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("selection_share_button"),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Share,
+                                    contentDescription = "Share selected notes",
+                                    tint = if (state.selectedNoteIds.isNotEmpty()) Color.White else Color(0xFF525252),
+                                )
+                            }
+                            OledPopupMenu(
+                                expanded = showShareMenu,
+                                onDismissRequest = { showShareMenu = false },
+                            ) {
+                                OledPopupMenuItem(
+                                    text = "Share as Text",
+                                    onClick = {
+                                        showShareMenu = false
+                                        viewModel.shareSelectedAsText { intent ->
+                                            if (!launchShareIntent(context, intent)) {
+                                                viewModel.showStatusMessage("No app available to share")
+                                            }
+                                        }
+                                    },
+                                    testTag = "selection_share_text",
+                                )
+                                OledPopupMenuItem(
+                                    text = "Share Markdown (.md)",
+                                    onClick = {
+                                        showShareMenu = false
+                                        viewModel.shareSelectedFiles(ExportFormat.MARKDOWN) { intent ->
+                                            if (!launchShareIntent(context, intent)) {
+                                                viewModel.showStatusMessage("No app available to share")
+                                            }
+                                        }
+                                    },
+                                    testTag = "selection_share_md",
+                                )
+                                OledPopupMenuItem(
+                                    text = "Share HTML (.html)",
+                                    onClick = {
+                                        showShareMenu = false
+                                        viewModel.shareSelectedFiles(ExportFormat.HTML) { intent ->
+                                            if (!launchShareIntent(context, intent)) {
+                                                viewModel.showStatusMessage("No app available to share")
+                                            }
+                                        }
+                                    },
+                                    testTag = "selection_share_html",
+                                )
+                                OledPopupMenuItem(
+                                    text = "Share PDF (.pdf)",
+                                    onClick = {
+                                        showShareMenu = false
+                                        viewModel.shareSelectedFiles(ExportFormat.PDF) { intent ->
+                                            if (!launchShareIntent(context, intent)) {
+                                                viewModel.showStatusMessage("No app available to share")
+                                            }
+                                        }
+                                    },
+                                    testTag = "selection_share_pdf",
+                                )
+                            }
+                        }
                         Box {
                             IconButton(
                                 onClick = { showExportMenu = true },
@@ -384,7 +470,11 @@ fun LibraryScreen(
                                         text = if (order == state.sortOrder) "● ${order.label}" else order.label,
                                         onClick = {
                                             showSortMenu = false
-                                            viewModel.onSortOrderSelected(order)
+                                            if (order != state.sortOrder) {
+                                                notesListState.requestScrollToItem(0, 0)
+                                                keywordListState.requestScrollToItem(0, 0)
+                                                viewModel.onSortOrderSelected(order)
+                                            }
                                         },
                                         testTag = "sort_option_${order.name.lowercase()}",
                                     )
@@ -439,6 +529,7 @@ fun LibraryScreen(
                             .fillMaxWidth()
                             .focusRequester(searchFocusRequester)
                             .trackFocusBounds()
+                            .dropFocusOnBack()
                             .testTag("search_notes_input"),
                     )
                 }
@@ -575,6 +666,7 @@ fun LibraryScreen(
                 }
             } else if (isKeywordActive) {
                 LazyColumn(
+                    state = keywordListState,
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 88.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -649,6 +741,7 @@ fun LibraryScreen(
                 }
             } else {
                 LazyColumn(
+                    state = notesListState,
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 88.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -889,11 +982,8 @@ private fun NoteSummaryCard(
         }
 
         if (showNotePreview) {
-            val highlightedSnippet = remember(item.snippet, searchQuery) {
-                applySearchHighlight(AnnotatedString(item.snippet), searchQuery)
-            }
             Text(
-                text = highlightedSnippet,
+                text = item.snippet,
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 minLines = 2,
@@ -946,9 +1036,6 @@ private fun KeywordMatchGroupCard(
     onOpenMatchOffset: (Int) -> Unit,
 ) {
     val note = group.note
-    val highlightedTitle = remember(note.title, searchQuery) {
-        applySearchHighlight(AnnotatedString(note.title), searchQuery)
-    }
 
     Column(
         modifier = Modifier
@@ -980,7 +1067,7 @@ private fun KeywordMatchGroupCard(
                 )
                 Spacer(modifier = Modifier.width(8.dp))
                 Text(
-                    text = highlightedTitle,
+                    text = note.title,
                     style = MaterialTheme.typography.titleSmall,
                     color = Color.White,
                     maxLines = 1,

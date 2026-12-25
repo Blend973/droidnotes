@@ -15,7 +15,9 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.awaitLongPressOrCancellation
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -38,7 +40,6 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
@@ -59,6 +60,7 @@ import androidx.compose.material.icons.outlined.KeyboardArrowUp
 import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.Save
 import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.outlined.Undo
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -102,9 +104,15 @@ import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextLayoutResult
@@ -127,6 +135,8 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.droidnotes.R
+import com.droidnotes.export.ExportFormat
+import com.droidnotes.export.launchShareIntent
 import com.droidnotes.export.safeFileName
 import com.droidnotes.markdown.MarkdownBlock
 import com.droidnotes.markdown.MarkdownPreview
@@ -136,11 +146,14 @@ import com.droidnotes.ui.components.NoIndication
 import com.droidnotes.ui.components.OledConfirmDialog
 import com.droidnotes.ui.components.OledPopupMenu
 import com.droidnotes.ui.components.OledPopupMenuItem
+import com.droidnotes.ui.components.dropFocusOnBack
 import com.droidnotes.ui.components.trackFocusBounds
 import com.droidnotes.ui.components.VerticalScrollIndicator
 import com.droidnotes.ui.theme.JetBrainsMonoFamily
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlin.math.abs
+import kotlin.math.roundToInt
 
 private const val CURSOR_MARKER = "⟦cursor⟧"
 
@@ -216,10 +229,22 @@ fun EditorScreen(
     var confirmExitUnsavedDialog by remember { mutableStateOf(false) }
     var showGoToLineDialog by remember { mutableStateOf(false) }
     var goToLineInput by remember { mutableStateOf("") }
+    var showShareDialog by remember { mutableStateOf(false) }
+    var shareSelectionSnapshot by remember { mutableStateOf("") }
+    var shareSelectedOnly by remember { mutableStateOf(false) }
+    val sel = state.contentField.selection
+    val selectedEditorText = if (!sel.collapsed && sel.min >= 0 && sel.max <= state.contentField.text.length) {
+        state.contentField.text.substring(sel.min, sel.max)
+    } else {
+        ""
+    }
     val goToLineMaxDigits = (state.contentField.text.length + 1).toString().length
     val editorFocusRequester = remember { FocusRequester() }
     val findFocusRequester = remember { FocusRequester() }
     val replaceFocusRequester = remember { FocusRequester() }
+    val focusManager = LocalFocusManager.current
+    val keyboard = LocalSoftwareKeyboardController.current
+    var isFindFocused by remember { mutableStateOf(false) }
 
     // Editing/find stays immediate, but preview highlighting is debounced so typing in the
     // find bar doesn't rebuild AnnotatedString for every table cell on every keystroke.
@@ -327,6 +352,10 @@ fun EditorScreen(
             showWikiPicker -> showWikiPicker = false
             editingBlock != null -> editingBlock = null
             showMoreMenu -> showMoreMenu = false
+            isFindFocused -> {
+                focusManager.clearFocus(force = true)
+                keyboard?.hide()
+            }
             else -> requestNavigateBack()
         }
     }
@@ -573,6 +602,16 @@ fun EditorScreen(
                             }
                             HorizontalDivider(color = MaterialTheme.colorScheme.outline)
                             OledPopupMenuItem(
+                                text = "Share…",
+                                onClick = {
+                                    showMoreMenu = false
+                                    shareSelectionSnapshot = selectedEditorText
+                                    shareSelectedOnly = selectedEditorText.isNotEmpty()
+                                    showShareDialog = true
+                                },
+                                testTag = "menu_share_note",
+                            )
+                            OledPopupMenuItem(
                                 text = "Export Markdown (.md)",
                                 onClick = {
                                     showMoreMenu = false
@@ -640,18 +679,48 @@ fun EditorScreen(
                         }
                     }
 
-                    val metricsParts = buildList {
-                        if (state.preferences.showLineCount) add("${state.lineCount}L")
-                        if (state.preferences.showWordCount) add("${state.wordCount}W")
-                        if (state.preferences.showCharCount) add("${state.charCount}C")
-                    }
-                    if (metricsParts.isNotEmpty()) {
-                        Text(
-                            text = metricsParts.joinToString(" · "),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.testTag("editor_metrics_text"),
-                        )
+                    if (effectiveMode != ActivePaneMode.PREVIEW && selectedEditorText.isNotEmpty()) {
+                        Row(
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .background(Color(0xFF141414), RoundedCornerShape(4.dp))
+                                .border(1.dp, Color.White, RoundedCornerShape(4.dp))
+                                .clickable {
+                                    shareSelectionSnapshot = selectedEditorText
+                                    shareSelectedOnly = true
+                                    showShareDialog = true
+                                }
+                                .padding(horizontal = 10.dp, vertical = 6.dp)
+                                .testTag("editor_share_selection_button"),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Share,
+                                contentDescription = "Share selected text",
+                                tint = Color.White,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Text(
+                                text = "Share",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color.White,
+                            )
+                        }
+                    } else {
+                        val metricsParts = buildList {
+                            if (state.preferences.showLineCount) add("${state.lineCount}L")
+                            if (state.preferences.showWordCount) add("${state.wordCount}W")
+                            if (state.preferences.showCharCount) add("${state.charCount}C")
+                        }
+                        if (metricsParts.isNotEmpty()) {
+                            Text(
+                                text = metricsParts.joinToString(" · "),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.testTag("editor_metrics_text"),
+                            )
+                        }
                     }
                 }
 
@@ -691,6 +760,10 @@ fun EditorScreen(
                                     .fillMaxWidth()
                                     .focusRequester(findFocusRequester)
                                     .trackFocusBounds()
+                                    .dropFocusOnBack(
+                                        registerBackHandler = false,
+                                        onFocusChange = { isFindFocused = it },
+                                    )
                                     .onPreviewKeyEvent { event ->
                                         if (event.type == KeyEventType.KeyDown) {
                                             when (event.key) {
@@ -1129,6 +1202,129 @@ fun EditorScreen(
             onDismiss = { confirmDeleteDialog = false },
             confirmTag = "confirm_delete_editor_note",
             dismissTag = "cancel_delete_editor_note",
+        )
+    }
+
+    if (showShareDialog) {
+        val hasSelection = shareSelectionSnapshot.isNotEmpty()
+        val effectiveSelectedOnly = hasSelection && shareSelectedOnly
+        val targetContent = if (effectiveSelectedOnly) shareSelectionSnapshot else state.contentField.text
+        val targetTitle = state.title.ifBlank { "Note" }
+        val fileNameOverride = if (effectiveSelectedOnly) "${safeFilenameBase}_selection" else safeFilenameBase
+        ShareNoteDialog(
+            hasSelection = hasSelection,
+            selectedOnly = effectiveSelectedOnly,
+            onSelectScope = { shareSelectedOnly = it },
+            onShareText = {
+                showShareDialog = false
+                viewModel.shareText(targetTitle, targetContent) { intent ->
+                    if (!launchShareIntent(context, intent)) {
+                        viewModel.showBanner("No app available to share")
+                    }
+                }
+            },
+            onShareFormat = { format ->
+                showShareDialog = false
+                viewModel.shareFile(targetTitle, targetContent, format, fileNameOverride) { intent ->
+                    if (!launchShareIntent(context, intent)) {
+                        viewModel.showBanner("No app available to share")
+                    }
+                }
+            },
+            onDismiss = { showShareDialog = false },
+        )
+    }
+}
+
+@Composable
+private fun ShareNoteDialog(
+    hasSelection: Boolean,
+    selectedOnly: Boolean,
+    onSelectScope: (Boolean) -> Unit,
+    onShareText: () -> Unit,
+    onShareFormat: (ExportFormat) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Surface(
+            color = Color(0xFF0A0A0A),
+            contentColor = Color.White,
+            border = BorderStroke(1.dp, Color.White),
+            shape = RoundedCornerShape(8.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 24.dp)
+                .widthIn(max = 400.dp),
+        ) {
+            Column(
+                modifier = Modifier.padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text("Share", style = MaterialTheme.typography.titleMedium, color = Color.White)
+                if (hasSelection) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        ModeChip(
+                            label = "Selected text",
+                            selected = selectedOnly,
+                            onClick = { onSelectScope(true) },
+                            testTag = "share_scope_selection",
+                        )
+                        ModeChip(
+                            label = "Whole note",
+                            selected = !selectedOnly,
+                            onClick = { onSelectScope(false) },
+                            testTag = "share_scope_note",
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.height(2.dp))
+                ShareOptionRow("Plain text", "share_format_text", onShareText)
+                ShareOptionRow("Markdown (.md)", "share_format_md") { onShareFormat(ExportFormat.MARKDOWN) }
+                ShareOptionRow("HTML (.html)", "share_format_html") { onShareFormat(ExportFormat.HTML) }
+                ShareOptionRow("PDF (.pdf)", "share_format_pdf") { onShareFormat(ExportFormat.PDF) }
+                Spacer(modifier = Modifier.height(4.dp))
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    OutlinedButton(
+                        onClick = onDismiss,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                        shape = RoundedCornerShape(6.dp),
+                        modifier = Modifier.testTag("share_dialog_cancel"),
+                    ) {
+                        Text("Cancel", color = Color(0xFFD4D4D4))
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ShareOptionRow(
+    label: String,
+    testTag: String,
+    onClick: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .defaultMinSize(minHeight = 48.dp)
+            .background(Color(0xFF141414), RoundedCornerShape(6.dp))
+            .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(6.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 12.dp)
+            .testTag(testTag),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Text(label, style = MaterialTheme.typography.bodyMedium, color = Color.White)
+        Icon(
+            imageVector = Icons.Outlined.Share,
+            contentDescription = label,
+            tint = Color(0xFFA3A3A3),
+            modifier = Modifier.size(18.dp),
         )
     }
 }
@@ -1570,7 +1766,6 @@ private fun MarkdownFormattingBar(
     arrangeTools: Boolean,
 ) {
     val scrollState = rememberScrollState()
-    val arrangeListState = rememberLazyListState()
     // Explicit MutableState objects (not delegated vars) for everything the
     // drag gesture and the auto-scroll/settle effects read and write: the
     // objects are stable, so handlers captured by pointerInput/effects
@@ -1580,28 +1775,45 @@ private fun MarkdownFormattingBar(
     val currentOrder = localOrderState.value
     val draggedIdState = remember { mutableStateOf<String?>(null) }
     val isDragActiveState = remember { mutableStateOf(false) }
-    val dragOffsetPxState = remember { mutableStateOf(0f) }
+    val dragOverlayLeftPxState = remember { mutableStateOf(0f) }
     val dragPointerXState = remember { mutableStateOf(0f) }
-    // Finger position within the dragged chip (invariant while dragging) and
-    // the chip's width, captured at drag start so the chip's visual centre
-    // can be derived from the pointer even when its layout slot has scrolled
-    // out of the list's visible items.
     val dragGrabOffsetPxState = remember { mutableStateOf(0f) }
     val dragItemWidthPxState = remember { mutableStateOf(0f) }
-    // Last laid-out width per tool id (plain map: written/read only from drag
-    // handlers, never composed), for crossed-item compensation when a crossed
-    // item is not currently laid out.
-    val toolbarItemWidthsPx = remember { mutableMapOf<String, Float>() }
+    val viewportWidthPxState = remember { mutableStateOf(0f) }
+    // Separate per-mode content bounds (leftInContentPx to widthPx) so toggling
+    // arrange mode can anchor on the exact tool currently visible at the left
+    // edge instead of jumping back to index 0 or losing the previous mode's layout.
+    val normalItemBounds = remember { mutableMapOf<String, Pair<Float, Float>>() }
+    val arrangeItemBounds = remember { mutableMapOf<String, Pair<Float, Float>>() }
     val wasArrangingState = remember { mutableStateOf(false) }
     val density = LocalDensity.current
+    val contentPaddingStartPx = with(density) { 10.dp.toPx() }
     val toolbarItemSpacingPx = with(density) { 8.dp.toPx() }
     val autoScrollEdgePx = with(density) { 56.dp.toPx() }
     val autoScrollMaxDeltaPx = with(density) { 16.dp.toPx() }
 
     // Enter/leave arrange mode (toggled from the top overflow menu): entering
     // restarts from the persisted order; leaving persists the local order and
-    // clears any in-flight drag, mirroring the removed in-bar Arrange/Done button.
+    // clears any in-flight drag. Both transitions preserve the scroll anchor so
+    // the toolbar stays right where the user was viewing it.
     LaunchedEffect(arrangeTools) {
+        val currentScroll = scrollState.value.toFloat()
+        val anchor: Pair<String, Float>? = when {
+            arrangeTools && !wasArrangingState.value -> {
+                val entry = normalItemBounds.entries
+                    .filter { (_, span) -> span.first + span.second > currentScroll }
+                    .minByOrNull { (_, span) -> span.first }
+                entry?.let { it.key to (currentScroll - it.value.first) }
+            }
+            !arrangeTools && wasArrangingState.value -> {
+                val entry = arrangeItemBounds.entries
+                    .filter { (_, span) -> span.first + span.second > currentScroll }
+                    .minByOrNull { (_, span) -> span.first }
+                entry?.let { it.key to (currentScroll - it.value.first) }
+            }
+            else -> null
+        }
+
         if (arrangeTools) {
             localOrderState.value = currentToolOrderState.value
             wasArrangingState.value = true
@@ -1610,7 +1822,18 @@ private fun MarkdownFormattingBar(
             onToolOrderChange(localOrderState.value)
             draggedIdState.value = null
             isDragActiveState.value = false
-            dragOffsetPxState.value = 0f
+        }
+
+        if (anchor != null) {
+            val (anchorId, relativeOffset) = anchor
+            val targetBounds = if (arrangeTools) arrangeItemBounds else normalItemBounds
+            withFrameNanos { }
+            targetBounds[anchorId]?.let { (targetLeft, _) ->
+                val targetScroll = (targetLeft + relativeOffset)
+                    .roundToInt()
+                    .coerceIn(0, scrollState.maxValue)
+                scrollState.scrollTo(targetScroll)
+            }
         }
     }
 
@@ -1672,16 +1895,18 @@ private fun MarkdownFormattingBar(
     }
 
     fun visibleToolbarBounds(): List<ToolbarItemBounds> {
-        val bounds = arrangeListState.layoutInfo.visibleItemsInfo.map { item ->
-            ToolbarItemBounds(
-                id = item.key.toString(),
-                index = item.index,
-                offsetPx = item.offset.toFloat(),
-                sizePx = item.size.toFloat(),
-            )
+        val scrollX = scrollState.value.toFloat()
+        val ids = effectiveOrderIds()
+        return ids.mapIndexedNotNull { index, id ->
+            arrangeItemBounds[id]?.let { (leftInContent, sizePx) ->
+                ToolbarItemBounds(
+                    id = id,
+                    index = index,
+                    offsetPx = leftInContent - scrollX,
+                    sizePx = sizePx,
+                )
+            }
         }
-        bounds.forEach { toolbarItemWidthsPx[it.id] = it.sizePx }
-        return bounds
     }
 
     fun moveDraggedItemIfNeeded() {
@@ -1690,23 +1915,22 @@ private fun MarkdownFormattingBar(
         val fromIndex = ids.indexOf(draggedId)
         if (fromIndex < 0) return
 
+        // Wait until the Row has laid out the latest order: in a Row with spacing,
+        // every laid-out item must appear strictly to the right of its predecessor.
+        var prevRight = Float.NEGATIVE_INFINITY
+        for (id in ids) {
+            val (left, width) = arrangeItemBounds[id] ?: return
+            if (left < prevRight - 1f) return
+            prevRight = left + width
+        }
+
         val bounds = visibleToolbarBounds()
-
-        // LazyRow layout information can temporarily describe
-        // the preceding order during placement animations.
-        if (bounds.any { ids.getOrNull(it.index) != it.id }) return
-
-        val boundsById = bounds.associateBy { it.id }
-
-        // Finger position is authoritative, not the animated
-        // position of the dragged LazyRow item.
-        val itemWidthPx =
-            boundsById[draggedId]?.sizePx ?: dragItemWidthPxState.value
+        if (bounds.size != ids.size) return
 
         val visualCenterPx =
             dragPointerXState.value -
                 dragGrabOffsetPxState.value +
-                itemWidthPx / 2f
+                dragItemWidthPxState.value / 2f
 
         val target = toolbarDragTarget(
             itemBounds = bounds,
@@ -1718,55 +1942,31 @@ private fun MarkdownFormattingBar(
         val toIndex = ids.indexOf(target.id)
         if (toIndex < 0 || fromIndex == toIndex) return
 
-        val movingRight = toIndex > fromIndex
-
-        val crossedIds = if (movingRight) {
-            ids.subList(fromIndex + 1, toIndex + 1)
-        } else {
-            ids.subList(toIndex, fromIndex)
-        }
-
-        // Resolve dimensions using stable IDs. Never substitute a
-        // different tool's width based on a stale layout index.
-        val crossedSizesPx = crossedIds.map { crossedId ->
-            boundsById[crossedId]?.sizePx
-                ?: toolbarItemWidthsPx[crossedId]
-                ?: return
-        }
-
-        dragOffsetPxState.value = adjustToolbarDragOffset(
-            dragOffsetPx = dragOffsetPxState.value,
-            crossedItemSizesPx = crossedSizesPx,
-            itemSpacingPx = toolbarItemSpacingPx,
-            movingRight = movingRight,
-        )
-
         localOrderState.value = moveToolbarItem(ids, draggedId, toIndex)
     }
 
-    fun startToolbarDrag(itemId: String, pointerOffsetInItemPx: Float) {
-        draggedIdState.value = itemId
+    fun startToolbarDrag(pointerXPx: Float) {
+        val bounds = visibleToolbarBounds()
+        if (bounds.isEmpty()) return
+        val hit = bounds.firstOrNull {
+            pointerXPx >= it.offsetPx && pointerXPx <= it.offsetPx + it.sizePx
+        } ?: bounds.firstOrNull {
+            pointerXPx >= it.offsetPx - toolbarItemSpacingPx / 2f &&
+                pointerXPx <= it.offsetPx + it.sizePx + toolbarItemSpacingPx / 2f
+        } ?: return
+
+        draggedIdState.value = hit.id
         isDragActiveState.value = true
-        dragOffsetPxState.value = 0f
-        dragGrabOffsetPxState.value = pointerOffsetInItemPx
-        val draggedInfo = arrangeListState.layoutInfo.visibleItemsInfo
-            .firstOrNull { it.key == itemId }
-        dragItemWidthPxState.value = draggedInfo?.size?.toFloat()
-            ?: toolbarItemWidthsPx[itemId]
-            ?: 0f
-        if (draggedInfo != null) {
-            toolbarItemWidthsPx[itemId] = draggedInfo.size.toFloat()
-        }
-        val itemOffsetPx = draggedInfo?.offset?.toFloat() ?: 0f
-        dragPointerXState.value = itemOffsetPx + pointerOffsetInItemPx
+        dragGrabOffsetPxState.value = (pointerXPx - hit.offsetPx).coerceIn(0f, hit.sizePx)
+        dragItemWidthPxState.value = hit.sizePx
+        dragPointerXState.value = pointerXPx
+        dragOverlayLeftPxState.value = hit.offsetPx
     }
 
-    fun dragToolbarItem(change: PointerInputChange, dragAmount: Offset) {
+    fun dragToolbarItemTo(pointerXPx: Float) {
         if (draggedIdState.value == null) return
-        dragOffsetPxState.value += dragAmount.x
-        // Track the finger in viewport coordinates purely from its own
-        // movement, independent of where the chip's slot currently lies.
-        dragPointerXState.value += dragAmount.x
+        dragPointerXState.value = pointerXPx
+        dragOverlayLeftPxState.value = pointerXPx - dragGrabOffsetPxState.value
         moveDraggedItemIfNeeded()
     }
 
@@ -1774,70 +1974,58 @@ private fun MarkdownFormattingBar(
         isDragActiveState.value = false
     }
 
-    fun cancelToolbarDrag() {
-        // A cancelled drag (detector interrupted, item recycled, …) drops the
-        // chip where it currently is, exactly like a normal release. The
-        // previous behaviour restored the drag-start order here, which made
-        // tools visibly snap back to their initial position whenever the
-        // gesture was cancelled mid-drag.
-        isDragActiveState.value = false
-    }
-
     // Edge auto-scroll while dragging, so tools beyond the viewport are
-    // reachable: every frame the dragged chip (or the pointer) is inside the
-    // edge zone, scroll by a proportional amount and compensate the drag
-    // offset by the consumed distance so the chip stays under the finger.
+    // reachable. Because the dragged chip is rendered as a viewport-coordinate
+    // overlay glued to the pointer, scrolling never shifts or drops it.
     LaunchedEffect(draggedIdState.value) {
         if (draggedIdState.value == null) return@LaunchedEffect
         while (draggedIdState.value != null) {
             withFrameNanos {}
             if (!isDragActiveState.value) break
-            val dragged = visibleToolbarBounds()
-                .firstOrNull { it.id == draggedIdState.value }
-            // Fall back to pointer-derived visual bounds when the dragged
-            // item's slot is outside the visible items (edge auto-scroll must
-            // keep working in exactly that situation).
-            val itemWidthPx = dragged?.sizePx ?: dragItemWidthPxState.value
-            // Use the pointer's viewport position consistently.
-            // Layout offsets can be stale during placement animations.
-            val visualLeftPx =
-                dragPointerXState.value - dragGrabOffsetPxState.value
+            val visualLeftPx = dragPointerXState.value - dragGrabOffsetPxState.value
             val deltaPx = toolbarAutoScrollDeltaPx(
                 visualLeftPx = visualLeftPx,
-                visualRightPx = visualLeftPx + itemWidthPx,
+                visualRightPx = visualLeftPx + dragItemWidthPxState.value,
                 pointerXPx = dragPointerXState.value,
-                viewportWidthPx = arrangeListState.layoutInfo.viewportSize.width.toFloat(),
+                viewportWidthPx = viewportWidthPxState.value,
                 edgeZonePx = autoScrollEdgePx,
                 maxDeltaPx = autoScrollMaxDeltaPx,
             )
             if (deltaPx != 0f) {
-                val consumedPx = arrangeListState.scrollBy(deltaPx)
+                val consumedPx = scrollState.scrollBy(deltaPx)
                 if (consumedPx != 0f) {
-                    dragOffsetPxState.value += consumedPx
                     moveDraggedItemIfNeeded()
                 }
             }
         }
     }
 
-    // On release, animate the remaining drag offset back into the item's
-    // (already final) slot instead of snapping, then end the drag. Neighbour
-    // displacement is handled by Modifier.animateItem() in the LazyRow.
+    // On release, ease the floating overlay chip directly into its final slot.
     LaunchedEffect(draggedIdState.value, isDragActiveState.value) {
-        if (draggedIdState.value == null || isDragActiveState.value) return@LaunchedEffect
-        val startOffsetPx = dragOffsetPxState.value
-        if (startOffsetPx != 0f) {
+        val settledId = draggedIdState.value ?: return@LaunchedEffect
+        if (isDragActiveState.value) return@LaunchedEffect
+        withFrameNanos { }
+        val startLeftPx = dragOverlayLeftPxState.value
+        val targetLeftPx = arrangeItemBounds[settledId]
+            ?.let { (leftInContent, _) -> leftInContent - scrollState.value.toFloat() }
+            ?: startLeftPx
+        val distancePx = targetLeftPx - startLeftPx
+        if (abs(distancePx) > 0.5f) {
             var startNanos = -1L
-            var currentOffsetPx = startOffsetPx
-            while (currentOffsetPx != 0f) {
-                currentOffsetPx = withFrameNanos { frameNanos ->
+            var done = false
+            while (!done) {
+                dragOverlayLeftPxState.value = withFrameNanos { frameNanos ->
                     if (startNanos < 0L) startNanos = frameNanos
                     val progress = ((frameNanos - startNanos).toDouble() / 1_000_000.0 / 150.0)
                         .coerceIn(0.0, 1.0)
                     val eased = 1.0 - (1.0 - progress) * (1.0 - progress)
-                    if (progress >= 1.0) 0f else (startOffsetPx * (1.0 - eased)).toFloat()
+                    if (progress >= 1.0) {
+                        done = true
+                        targetLeftPx
+                    } else {
+                        (startLeftPx + distancePx * eased).toFloat()
+                    }
                 }
-                dragOffsetPxState.value = currentOffsetPx
             }
         }
         draggedIdState.value = null
@@ -1854,8 +2042,49 @@ private fun MarkdownFormattingBar(
             // vertical padding = 52dp total. The scrollbar overlays the 8dp
             // strip above the visual chips (2dp row padding + 6dp chip
             // padding) instead of occupying its own row above the tools.
-            Box(modifier = Modifier.fillMaxWidth()) {
-                if (!arrangeTools) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .onSizeChanged { viewportWidthPxState.value = it.width.toFloat() },
+            ) {
+                // Both normal and arrange modes share a non-lazy Row + scrollState so
+                // items are never recycled/cancelled mid-drag near edges, view position
+                // is preserved across mode toggles, and the scrollbar behaves identically.
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .pointerInput(arrangeTools) {
+                            if (!arrangeTools) return@pointerInput
+                            awaitEachGesture {
+                                val down = awaitFirstDown(requireUnconsumed = true)
+                                val longPress = awaitLongPressOrCancellation(down.id)
+                                    ?: return@awaitEachGesture
+                                startToolbarDrag(longPress.position.x)
+                                if (draggedIdState.value == null) return@awaitEachGesture
+                                try {
+                                    var lastX = longPress.position.x
+                                    while (true) {
+                                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                                        val change = event.changes.firstOrNull { it.id == down.id }
+                                        if (change == null || !change.pressed) {
+                                            change?.consume()
+                                            break
+                                        }
+                                        val dx = change.position.x - lastX
+                                        lastX = change.position.x
+                                        change.consume()
+                                        if (dx != 0f) {
+                                            dragToolbarItemTo(change.position.x)
+                                        } else {
+                                            dragPointerXState.value = change.position.x
+                                        }
+                                    }
+                                } finally {
+                                    endToolbarDrag()
+                                }
+                            }
+                        },
+                ) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1865,69 +2094,62 @@ private fun MarkdownFormattingBar(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         orderedTools.forEach { tool ->
-                            if (tool.id == imageTool.id) {
-                                ToolbarIconChip(
-                                    icon = Icons.Outlined.Image,
-                                    contentDescription = "Insert image",
-                                    testTag = "toolbar_pick_image",
-                                    onClick = tool.onClick,
-                                )
-                            } else {
-                                ToolbarChip(tool.label, bold = tool.bold, enabled = tool.enabled, onClick = tool.onClick)
+                            key(tool.id) {
+                                val itemModifier = Modifier.onGloballyPositioned { coords ->
+                                    val span = (contentPaddingStartPx + coords.positionInParent().x) to coords.size.width.toFloat()
+                                    if (arrangeTools) {
+                                        arrangeItemBounds[tool.id] = span
+                                    } else {
+                                        normalItemBounds[tool.id] = span
+                                    }
+                                }
+                                if (!arrangeTools) {
+                                    Box(modifier = itemModifier) {
+                                        if (tool.id == imageTool.id) {
+                                            ToolbarIconChip(
+                                                icon = Icons.Outlined.Image,
+                                                contentDescription = "Insert image",
+                                                testTag = "toolbar_pick_image",
+                                                onClick = tool.onClick,
+                                            )
+                                        } else {
+                                            ToolbarChip(tool.label, bold = tool.bold, enabled = tool.enabled, onClick = tool.onClick)
+                                        }
+                                    }
+                                } else {
+                                    val isDragged = tool.id == draggedIdState.value
+                                    ReorderableToolbarChip(
+                                        tool = tool,
+                                        modifier = itemModifier.alpha(if (isDragged) 0f else 1f),
+                                    )
+                                }
                             }
-                        }
-                    }
-                } else {
-                    // Drag-to-arrange surface: a keyed LazyRow, long-press-dragged with
-                    // the chip following the finger (see ReorderableToolbarChip and the
-                    // drag machinery above). This replaces dragging inside the normal
-                    // horizontally-scrolling Row, where the gesture fought the parent
-                    // scroll, the chip did not follow the finger between fixed-threshold
-                    // steps, and off-screen tools could not be reached. Scrolling is
-                    // locked only while a chip is dragged/settling; the edge auto-scroll
-                    // effect above covers reaching off-screen tools mid-drag.
-                    // Note: no custom cacheWindow here — that API does not
-                    // exist in this project's Compose BOM (2024.09). The drag
-                    // machinery above tolerates the dragged item's slot
-                    // leaving the visible items (pointer-based centre), and a
-                    // cancelled drag commits instead of reverting.
-                    LazyRow(
-                        state = arrangeListState,
-                        modifier = Modifier.fillMaxWidth(),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        userScrollEnabled = draggedIdState.value == null,
-                    ) {
-                        items(orderedTools, key = { tool -> tool.id }) { tool ->
-                            val isDragged = tool.id == draggedIdState.value
-                            ReorderableToolbarChip(
-                                tool = tool,
-                                isDragged = isDragged,
-                                dragTranslationPx = {
-                                    if (tool.id == draggedIdState.value) dragOffsetPxState.value else 0f
-                                },
-                                // The dragged item follows the finger through its drag offset;
-                                // also animating its placement would apply the slot change twice.
-                                // Neighbours animate their displacement via animateItem().
-                                modifier = if (isDragged) Modifier else Modifier.animateItem(),
-                                onDragStart = { startOffset -> startToolbarDrag(tool.id, startOffset.x) },
-                                onDrag = { change, dragAmount -> dragToolbarItem(change, dragAmount) },
-                                onDragEnd = { endToolbarDrag() },
-                                onDragCancel = { cancelToolbarDrag() },
-                            )
                         }
                     }
                 }
 
-                if (!arrangeTools && showScrollbars && scrollState.maxValue > 0) {
+                val draggedTool = draggedIdState.value?.let { toolsById[it] }
+                if (arrangeTools && draggedTool != null) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.CenterStart)
+                            .graphicsLayer {
+                                translationX = dragOverlayLeftPxState.value
+                                alpha = 0.92f
+                            },
+                    ) {
+                        ReorderableToolbarChip(tool = draggedTool)
+                    }
+                }
+
+                if (showScrollbars && scrollState.maxValue > 0) {
                     HorizontalScrollIndicator(
                         progress = { scrollState.value.toFloat() / scrollState.maxValue.coerceAtLeast(1) },
                         thumbFraction = {
                             scrollState.viewportSize.toFloat() /
                                 (scrollState.viewportSize + scrollState.maxValue).coerceAtLeast(1)
                         },
-                        isScrolling = { scrollState.isScrollInProgress },
+                        isScrolling = { scrollState.isScrollInProgress || draggedIdState.value != null },
                         onScrollToFraction = { fraction ->
                             scrollState.scrollTo((fraction * scrollState.maxValue).toInt())
                         },
@@ -1944,43 +2166,13 @@ private fun MarkdownFormattingBar(
     }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun ReorderableToolbarChip(
     tool: MarkdownTool,
-    isDragged: Boolean,
-    dragTranslationPx: () -> Float,
     modifier: Modifier = Modifier,
-    onDragStart: (Offset) -> Unit,
-    onDrag: (PointerInputChange, Offset) -> Unit,
-    onDragEnd: () -> Unit,
-    onDragCancel: () -> Unit,
 ) {
-    val currentOnDragStart by rememberUpdatedState(onDragStart)
-    val currentOnDrag by rememberUpdatedState(onDrag)
-    val currentOnDragEnd by rememberUpdatedState(onDragEnd)
-    val currentOnDragCancel by rememberUpdatedState(onDragCancel)
-    val currentDragTranslationPx by rememberUpdatedState(dragTranslationPx)
     Row(
-        modifier = modifier
-            .height(48.dp)
-            // The chip follows the finger for the whole drag (not just at
-            // fixed-threshold steps); the offset is read in the draw layer so
-            // drag events do not recompose the whole toolbar.
-            .graphicsLayer {
-                translationX = currentDragTranslationPx()
-                alpha = if (isDragged) 0.92f else 1f
-            }
-            .pointerInput(tool.id) {
-                detectDragGesturesAfterLongPress(
-                    onDragStart = { startOffset -> currentOnDragStart(startOffset) },
-                    onDragEnd = { currentOnDragEnd() },
-                    onDragCancel = { currentOnDragCancel() },
-                ) { change, dragAmount ->
-                    change.consume()
-                    currentOnDrag(change, dragAmount)
-                }
-            },
+        modifier = modifier.height(48.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(4.dp),
     ) {

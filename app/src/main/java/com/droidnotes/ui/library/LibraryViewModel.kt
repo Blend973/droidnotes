@@ -1,5 +1,6 @@
 package com.droidnotes.ui.library
 
+import android.content.Intent
 import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
@@ -27,6 +28,8 @@ import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import java.text.Collator
+import java.util.Locale
 
 data class KeywordMatchLine(
     val lineNumber: Int,
@@ -129,7 +132,7 @@ class LibraryViewModel(
         Triple(allNotes, prefs, params)
     }.flatMapLatest { (allNotes, prefs, params) ->
         // File search filters note titles only; keyword search is handled
-        // in-memory over title + content in sourceNotes below.
+        // in-memory over file content only in sourceNotes below.
         val trimmedQuery = params.query.trim()
         val matchedNotes: Flow<List<NoteEntity>?> =
             if (trimmedQuery.isEmpty() || params.keywordSearchMode) {
@@ -147,8 +150,7 @@ class LibraryViewModel(
 
             val sourceNotes = when {
                 params.keywordSearchMode && trimmedQuery.isNotEmpty() -> allNotes.filter { note ->
-                    note.title.contains(trimmedQuery, ignoreCase = true) ||
-                        note.content.contains(trimmedQuery, ignoreCase = true)
+                    note.content.contains(trimmedQuery, ignoreCase = true)
                 }
                 trimmedQuery.isEmpty() -> allNotes
                 else -> matched.orEmpty()
@@ -159,23 +161,7 @@ class LibraryViewModel(
                 .filter { params.selectedTag == null || params.selectedTag in it.tagList() }
                 .toList()
 
-            val sorted = when (activeSort) {
-                SortOrder.UPDATED_DESC -> filtered.sortedWith(
-                    compareByDescending<NoteEntity> { it.isBookmarked }.thenByDescending { it.updatedAt }
-                )
-                SortOrder.CREATED_DESC -> filtered.sortedWith(
-                    compareByDescending<NoteEntity> { it.isBookmarked }.thenByDescending { it.createdAt }
-                )
-                SortOrder.TITLE_ASC -> filtered.sortedWith(
-                    compareByDescending<NoteEntity> { it.isBookmarked }.thenBy { it.title.lowercase() }
-                )
-                SortOrder.TITLE_DESC -> filtered.sortedWith(
-                    compareByDescending<NoteEntity> { it.isBookmarked }.thenByDescending { it.title.lowercase() }
-                )
-                SortOrder.WORDS_DESC -> filtered.sortedWith(
-                    compareByDescending<NoteEntity> { it.isBookmarked }.thenByDescending { it.wordCount }
-                )
-            }
+            val sorted = sortNotes(filtered, activeSort)
 
             val items = sorted.map { note ->
                 NoteSummaryItem(
@@ -377,17 +363,75 @@ class LibraryViewModel(
         }
     }
 
+    fun shareSelectedAsText(onReady: (Intent) -> Unit) {
+        val ids = selectedNoteIds.value.toList()
+        if (ids.isEmpty()) return
+        viewModelScope.launch {
+            val notes = ids.mapNotNull { repository.getNoteById(it) }
+                .let { sortNotes(it, uiState.value.sortOrder) }
+            if (notes.isEmpty()) return@launch
+            onReady(exporter.buildShareNotesTextIntent(notes.map { it.title to it.content }))
+        }
+    }
+
+    fun shareSelectedFiles(format: ExportFormat, onReady: (Intent) -> Unit) {
+        val ids = selectedNoteIds.value.toList()
+        if (ids.isEmpty()) return
+        viewModelScope.launch {
+            val notes = ids.mapNotNull { repository.getNoteById(it) }
+                .let { sortNotes(it, uiState.value.sortOrder) }
+                .map { it.title to it.content }
+            if (notes.isEmpty()) return@launch
+            exporter.prepareSharedFiles(notes, format)
+                .onSuccess { uris ->
+                    val subject = if (notes.size == 1) notes.first().first.ifBlank { "Note" } else "${notes.size} notes"
+                    onReady(exporter.buildShareFilesIntent(uris, format, subject))
+                }
+                .onFailure {
+                    statusMessage.value = "Share failed"
+                }
+        }
+    }
+
+    fun showStatusMessage(message: String) {
+        statusMessage.value = message
+    }
+
     fun clearStatusMessage() {
         statusMessage.value = null
     }
 
+    private fun sortNotes(notes: List<NoteEntity>, sortOrder: SortOrder): List<NoteEntity> {
+        val collator = Collator.getInstance(Locale.getDefault()).apply {
+            strength = Collator.SECONDARY
+        }
+        val titleOrder = Comparator<String> { a, b -> collator.compare(a, b) }
+        val baseComparator: Comparator<NoteEntity> = when (sortOrder) {
+            SortOrder.UPDATED_DESC -> compareByDescending<NoteEntity> { it.updatedAt }
+                .thenBy(titleOrder) { it.title }
+                .thenBy { it.id }
+            SortOrder.CREATED_DESC -> compareByDescending<NoteEntity> { it.createdAt }
+                .thenBy(titleOrder) { it.title }
+                .thenBy { it.id }
+            SortOrder.TITLE_ASC -> compareBy<NoteEntity, String>(titleOrder) { it.title }
+                .thenBy { it.title }
+                .thenBy { it.id }
+            SortOrder.TITLE_DESC -> compareByDescending<NoteEntity, String>(titleOrder) { it.title }
+                .thenByDescending { it.title }
+                .thenBy { it.id }
+            SortOrder.WORDS_DESC -> compareByDescending<NoteEntity> { it.wordCount }
+                .thenByDescending { it.updatedAt }
+                .thenBy(titleOrder) { it.title }
+                .thenBy { it.id }
+        }
+        return notes.sortedWith(
+            compareByDescending<NoteEntity> { it.isBookmarked }
+                .then(baseComparator)
+        )
+    }
+
     private fun buildKeywordMatchGroup(note: NoteEntity, query: String): NoteKeywordMatchGroup? {
         var totalCount = 0
-        var titlePos = note.title.indexOf(query, 0, ignoreCase = true)
-        while (titlePos >= 0) {
-            totalCount++
-            titlePos = note.title.indexOf(query, titlePos + query.length.coerceAtLeast(1), ignoreCase = true)
-        }
 
         val linesList = mutableListOf<KeywordMatchLine>()
         val content = note.content

@@ -17,7 +17,6 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.awaitLongPressOrCancellation
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -1788,9 +1787,11 @@ private fun MarkdownFormattingBar(
     val wasArrangingState = remember { mutableStateOf(false) }
     val density = LocalDensity.current
     val contentPaddingStartPx = with(density) { 10.dp.toPx() }
+    val scrollbarStripHeightPx = with(density) { 8.dp.toPx() }
     val toolbarItemSpacingPx = with(density) { 8.dp.toPx() }
     val autoScrollEdgePx = with(density) { 56.dp.toPx() }
     val autoScrollMaxDeltaPx = with(density) { 16.dp.toPx() }
+    val showScrollbarsState = rememberUpdatedState(showScrollbars)
 
     // Enter/leave arrange mode (toggled from the top overflow menu): entering
     // restarts from the persisted order; leaving persists the local order and
@@ -2056,13 +2057,43 @@ private fun MarkdownFormattingBar(
                         .pointerInput(arrangeTools) {
                             if (!arrangeTools) return@pointerInput
                             awaitEachGesture {
-                                val down = awaitFirstDown(requireUnconsumed = true)
-                                val longPress = awaitLongPressOrCancellation(down.id)
-                                    ?: return@awaitEachGesture
-                                startToolbarDrag(longPress.position.x)
+                                // Observe on Initial pass so neither horizontalScroll nor child
+                                // modifiers can swallow the down event before long-press fires.
+                                val down = awaitFirstDown(
+                                    requireUnconsumed = false,
+                                    pass = PointerEventPass.Initial,
+                                )
+                                // Leave the top 8.dp scrollbar strip to HorizontalScrollIndicator.
+                                if (showScrollbarsState.value &&
+                                    scrollState.maxValue > 0 &&
+                                    down.position.y < scrollbarStripHeightPx
+                                ) {
+                                    return@awaitEachGesture
+                                }
+                                val startPosition = down.position
+                                var currentPosition = startPosition
+                                val touchSlop = viewConfiguration.touchSlop
+                                val timedOutForLongPress = withTimeoutOrNull(
+                                    viewConfiguration.longPressTimeoutMillis,
+                                ) {
+                                    while (true) {
+                                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                                        val change = event.changes.firstOrNull { it.id == down.id }
+                                            ?: return@withTimeoutOrNull false
+                                        if (!change.pressed) return@withTimeoutOrNull false
+                                        currentPosition = change.position
+                                        if ((currentPosition - startPosition).getDistance() > touchSlop) {
+                                            return@withTimeoutOrNull false
+                                        }
+                                    }
+                                    @Suppress("UNREACHABLE_CODE")
+                                    false
+                                } == null
+                                if (!timedOutForLongPress) return@awaitEachGesture
+
+                                startToolbarDrag(currentPosition.x)
                                 if (draggedIdState.value == null) return@awaitEachGesture
                                 try {
-                                    var lastX = longPress.position.x
                                     while (true) {
                                         val event = awaitPointerEvent(PointerEventPass.Initial)
                                         val change = event.changes.firstOrNull { it.id == down.id }
@@ -2070,14 +2101,10 @@ private fun MarkdownFormattingBar(
                                             change?.consume()
                                             break
                                         }
-                                        val dx = change.position.x - lastX
-                                        lastX = change.position.x
+                                        // Consume on Initial pass so horizontalScroll never steals
+                                        // drag events from the held chip.
                                         change.consume()
-                                        if (dx != 0f) {
-                                            dragToolbarItemTo(change.position.x)
-                                        } else {
-                                            dragPointerXState.value = change.position.x
-                                        }
+                                        dragToolbarItemTo(change.position.x)
                                     }
                                 } finally {
                                     endToolbarDrag()
@@ -2096,6 +2123,7 @@ private fun MarkdownFormattingBar(
                         orderedTools.forEach { tool ->
                             key(tool.id) {
                                 val itemModifier = Modifier.onGloballyPositioned { coords ->
+                                    if (!coords.isAttached) return@onGloballyPositioned
                                     val span = (contentPaddingStartPx + coords.positionInParent().x) to coords.size.width.toFloat()
                                     if (arrangeTools) {
                                         arrangeItemBounds[tool.id] = span
@@ -2177,7 +2205,7 @@ private fun ReorderableToolbarChip(
         horizontalArrangement = Arrangement.spacedBy(4.dp),
     ) {
         Text("⠿", style = MaterialTheme.typography.labelMedium, color = Color.White)
-        ToolbarChip(tool.label, bold = tool.bold, enabled = true, onClick = {})
+        ToolbarChip(tool.label, bold = tool.bold, enabled = true, onClick = null)
     }
 }
 
@@ -2186,17 +2214,23 @@ private fun ToolbarChip(
     label: String,
     bold: Boolean = false,
     enabled: Boolean = true,
-    onClick: () -> Unit,
+    onClick: (() -> Unit)?,
 ) {
     Box(
         modifier = Modifier
             .height(48.dp)
             .defaultMinSize(minWidth = 48.dp)
-            .clickable(
-                enabled = enabled,
-                interactionSource = null,
-                indication = NoIndication,
-                onClick = onClick,
+            .then(
+                if (onClick != null) {
+                    Modifier.clickable(
+                        enabled = enabled,
+                        interactionSource = null,
+                        indication = NoIndication,
+                        onClick = onClick,
+                    )
+                } else {
+                    Modifier
+                }
             )
             .padding(vertical = 6.dp),
         contentAlignment = Alignment.Center,
